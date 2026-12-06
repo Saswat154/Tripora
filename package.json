@@ -1,0 +1,22 @@
+{
+  "name": "tripora",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tripora — Production-Ready Hybrid Travel & Tour Booking Marketplace",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev:backend": "npm --workspace=backend run dev",
+    "dev:frontend": "npm --workspace=frontend run dev",
+    "build:backend": "npm --workspace=backend run build",
+    "build:frontend": "npm --workspace=frontend run build",
+    "build": "npm run build:backend && npm run build:frontend",
+    "test:backend": "npm --workspace=backend test",
+    "lint:frontend": "npm --workspace=frontend run lint",
+    "typecheck:backend": "npm --workspace=backend run typecheck",
+    "typecheck:frontend": "npm --workspace=frontend run typecheck",
+    "seed": "npm --workspace=backend run seed"
+  }
+}
