@@ -1,17 +1,11 @@
-import {
-  CityModel,
-  CountryModel,
-  DestinationMediaModel,
-  DestinationModel,
-  StateModel,
-} from './destination.model';
+import { Prisma, TourStatus } from '@prisma/client';
+import { prisma } from '../../config/database';
 import { NotFoundError } from '../../utils/errors';
 import { buildPaginationMeta, parsePagination, slugify } from '../../utils/pagination';
-import { TourModel, TourStatus } from '../tours/tour.model';
 
 export class DestinationService {
   async listCountries() {
-    return CountryModel.find().sort({ name: 1 }).lean();
+    return prisma.country.findMany({ orderBy: { name: 'asc' } });
   }
 
   async createCountry(payload: {
@@ -20,45 +14,77 @@ export class DestinationService {
     isDomestic: boolean;
     isPublished: boolean;
   }) {
-    return CountryModel.create({
-      ...payload,
-      slug: slugify(payload.name),
+    return prisma.country.create({
+      data: {
+        name: payload.name,
+        code: payload.code.toUpperCase(),
+        slug: slugify(payload.name),
+        isDomestic: payload.isDomestic,
+        isPublished: payload.isPublished,
+      },
     });
   }
 
   async updateCountry(id: string, payload: Record<string, unknown>) {
-    if (typeof payload.name === 'string') payload.slug = slugify(payload.name);
-    const updated = await CountryModel.findByIdAndUpdate(id, { $set: payload }, { new: true });
-    if (!updated) throw new NotFoundError('Country not found');
-    return updated;
+    const existing = await prisma.country.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundError('Country not found');
+    const data: Prisma.CountryUpdateInput = {};
+    if (typeof payload.name === 'string') {
+      data.name = payload.name;
+      data.slug = slugify(payload.name);
+    }
+    if (typeof payload.code === 'string') data.code = payload.code.toUpperCase();
+    if (typeof payload.isDomestic === 'boolean') data.isDomestic = payload.isDomestic;
+    if (typeof payload.isPublished === 'boolean') data.isPublished = payload.isPublished;
+    return prisma.country.update({ where: { id }, data });
   }
 
   async listStates(countryId?: string) {
-    const filter = countryId ? { countryId } : {};
-    return StateModel.find(filter).populate('countryId', 'name code').sort({ name: 1 }).lean();
+    const rows = await prisma.state.findMany({
+      where: countryId ? { countryId } : undefined,
+      include: { country: { select: { id: true, name: true, code: true } } },
+      orderBy: { name: 'asc' },
+    });
+    return rows.map(({ country, ...rest }) => ({ ...rest, countryId: country }));
   }
 
   async createState(payload: { countryId: string; name: string; isPublished: boolean }) {
-    return StateModel.create({
-      ...payload,
-      slug: slugify(payload.name),
+    return prisma.state.create({
+      data: {
+        countryId: payload.countryId,
+        name: payload.name,
+        slug: slugify(payload.name),
+        isPublished: payload.isPublished,
+      },
     });
   }
 
   async updateState(id: string, payload: Record<string, unknown>) {
-    if (typeof payload.name === 'string') payload.slug = slugify(payload.name);
-    const updated = await StateModel.findByIdAndUpdate(id, { $set: payload }, { new: true });
-    if (!updated) throw new NotFoundError('State not found');
-    return updated;
+    const existing = await prisma.state.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundError('State not found');
+    const data: Prisma.StateUpdateInput = {};
+    if (typeof payload.name === 'string') {
+      data.name = payload.name;
+      data.slug = slugify(payload.name);
+    }
+    if (typeof payload.isPublished === 'boolean') data.isPublished = payload.isPublished;
+    return prisma.state.update({ where: { id }, data });
   }
 
   async listCities(stateId?: string) {
-    const filter = stateId ? { stateId } : {};
-    return CityModel.find(filter)
-      .populate('stateId', 'name')
-      .populate('countryId', 'name')
-      .sort({ name: 1 })
-      .lean();
+    const rows = await prisma.city.findMany({
+      where: stateId ? { stateId } : undefined,
+      include: {
+        state: { select: { id: true, name: true } },
+        country: { select: { id: true, name: true } },
+      },
+      orderBy: { name: 'asc' },
+    });
+    return rows.map(({ state, country, ...rest }) => ({
+      ...rest,
+      stateId: state,
+      countryId: country,
+    }));
   }
 
   async createCity(payload: {
@@ -67,105 +93,173 @@ export class DestinationService {
     name: string;
     isPublished: boolean;
   }) {
-    return CityModel.create({
-      ...payload,
-      slug: slugify(payload.name),
+    return prisma.city.create({
+      data: {
+        countryId: payload.countryId,
+        stateId: payload.stateId,
+        name: payload.name,
+        slug: slugify(payload.name),
+        isPublished: payload.isPublished,
+      },
     });
   }
 
   async updateCity(id: string, payload: Record<string, unknown>) {
-    if (typeof payload.name === 'string') payload.slug = slugify(payload.name);
-    const updated = await CityModel.findByIdAndUpdate(id, { $set: payload }, { new: true });
-    if (!updated) throw new NotFoundError('City not found');
-    return updated;
+    const existing = await prisma.city.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundError('City not found');
+    const data: Prisma.CityUpdateInput = {};
+    if (typeof payload.name === 'string') {
+      data.name = payload.name;
+      data.slug = slugify(payload.name);
+    }
+    if (typeof payload.isPublished === 'boolean') data.isPublished = payload.isPublished;
+    return prisma.city.update({ where: { id }, data });
   }
 
   async listDestinations(query: Record<string, unknown>, includeUnpublished = false) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
-    if (!includeUnpublished) filter.isPublished = true;
-    if (query.featured === 'true') filter.isFeatured = true;
-    if (query.domestic === 'true') filter.isDomestic = true;
-    if (query.domestic === 'false') filter.isDomestic = false;
-    if (query.countryId) filter.countryId = query.countryId;
+    const where: Prisma.DestinationWhereInput = {};
+    if (!includeUnpublished) where.isPublished = true;
+    if (query.featured === 'true') where.isFeatured = true;
+    if (query.domestic === 'true') where.isDomestic = true;
+    if (query.domestic === 'false') where.isDomestic = false;
+    if (query.countryId) where.countryId = String(query.countryId);
     if (query.search) {
-      const rx = new RegExp(String(query.search), 'i');
-      filter.$or = [{ name: rx }, { tagline: rx }, { description: rx }];
+      const s = String(query.search);
+      where.OR = [
+        { name: { contains: s, mode: 'insensitive' } },
+        { tagline: { contains: s, mode: 'insensitive' } },
+        { description: { contains: s, mode: 'insensitive' } },
+      ];
     }
 
-    const [items, total] = await Promise.all([
-      DestinationModel.find(filter)
-        .populate('countryId', 'name code slug isDomestic')
-        .populate('stateId', 'name slug')
-        .populate('cityId', 'name slug')
-        .sort({ isFeatured: -1, name: 1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      DestinationModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.destination.findMany({
+        where,
+        include: {
+          country: { select: { id: true, name: true, code: true, slug: true, isDomestic: true } },
+          state: { select: { id: true, name: true, slug: true } },
+          city: { select: { id: true, name: true, slug: true } },
+        },
+        orderBy: [{ isFeatured: 'desc' }, { name: 'asc' }],
+        skip,
+        take: limit,
+      }),
+      prisma.destination.count({ where }),
     ]);
+
+    const items = rows.map(({ country, state, city, ...rest }) => ({
+      ...rest,
+      countryId: country,
+      stateId: state,
+      cityId: city,
+    }));
 
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
 
   async getPublicDestinationBySlug(slugOrId: string) {
-    const isId = /^[0-9a-fA-F]{24}$/.test(slugOrId);
-    const destination = await DestinationModel.findOne(
-      isId ? { _id: slugOrId, isPublished: true } : { slug: slugOrId, isPublished: true }
-    )
-      .populate('countryId', 'name code slug')
-      .populate('stateId', 'name slug')
-      .populate('cityId', 'name slug')
-      .lean();
+    const destRow = await prisma.destination.findFirst({
+      where: {
+        isPublished: true,
+        OR: [{ id: slugOrId }, { slug: slugOrId }],
+      },
+      include: {
+        country: { select: { id: true, name: true, code: true, slug: true } },
+        state: { select: { id: true, name: true, slug: true } },
+        city: { select: { id: true, name: true, slug: true } },
+      },
+    });
 
-    if (!destination) throw new NotFoundError('Destination not found');
+    if (!destRow) throw new NotFoundError('Destination not found');
 
-    const [media, tours] = await Promise.all([
-      DestinationMediaModel.find({ destinationId: destination._id }).sort({ sortOrder: 1 }).lean(),
-      TourModel.find({
-        destinationId: destination._id,
-        status: TourStatus.PUBLISHED,
-      })
-        .populate('vendorId', 'businessName slug isInternal ratingAverage')
-        .sort({ isFeatured: -1, ratingAverage: -1 })
-        .lean(),
+    const { country, state, city, ...rest } = destRow;
+    const destination = {
+      ...rest,
+      countryId: country,
+      stateId: state,
+      cityId: city,
+    };
+
+    const [media, tourRows] = await Promise.all([
+      prisma.destinationMedia.findMany({
+        where: { destinationId: destRow.id },
+        orderBy: { sortOrder: 'asc' },
+      }),
+      prisma.tour.findMany({
+        where: {
+          destinationId: destRow.id,
+          status: TourStatus.PUBLISHED,
+        },
+        include: {
+          vendor: {
+            select: { id: true, businessName: true, slug: true, isInternal: true, ratingAverage: true },
+          },
+        },
+        orderBy: [{ isFeatured: 'desc' }, { ratingAverage: 'desc' }],
+      }),
     ]);
 
+    const tours = tourRows.map(({ vendor, ...t }) => ({ ...t, vendorId: vendor }));
     return { destination, media, tours };
   }
 
   async createDestination(payload: Record<string, unknown>) {
-    const baseSlug = slugify(String(payload.name));
-    const exists = await DestinationModel.findOne({ slug: baseSlug });
+    const baseSlug = slugify(String(payload.name)) || 'destination';
+    const exists = await prisma.destination.findUnique({ where: { slug: baseSlug } });
     const slug = exists ? `${baseSlug}-${Date.now().toString(36)}` : baseSlug;
-    return DestinationModel.create({ ...payload, slug });
+
+    return prisma.destination.create({
+      data: {
+        countryId: String(payload.countryId),
+        stateId: payload.stateId ? String(payload.stateId) : null,
+        cityId: payload.cityId ? String(payload.cityId) : null,
+        name: String(payload.name),
+        slug,
+        tagline: payload.tagline ? String(payload.tagline) : null,
+        description: String(payload.description),
+        coverImageUrl: String(payload.coverImageUrl),
+        bestTimeToVisit: payload.bestTimeToVisit ? String(payload.bestTimeToVisit) : null,
+        highlights: Array.isArray(payload.highlights) ? (payload.highlights as string[]) : [],
+        isFeatured: Boolean(payload.isFeatured ?? false),
+        isDomestic: payload.isDomestic !== undefined ? Boolean(payload.isDomestic) : true,
+        isPublished: payload.isPublished !== undefined ? Boolean(payload.isPublished) : true,
+        seoTitle: payload.seoTitle ? String(payload.seoTitle) : null,
+        seoDescription: payload.seoDescription ? String(payload.seoDescription) : null,
+      },
+    });
   }
 
   async updateDestination(id: string, payload: Record<string, unknown>) {
+    const existing = await prisma.destination.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundError('Destination not found');
+    const data: Prisma.DestinationUpdateInput = { ...payload } as Prisma.DestinationUpdateInput;
     if (typeof payload.name === 'string') {
-      payload.slug = slugify(payload.name);
+      data.slug = slugify(payload.name);
     }
-    const updated = await DestinationModel.findByIdAndUpdate(
-      id,
-      { $set: payload },
-      { new: true, runValidators: true }
-    );
-    if (!updated) throw new NotFoundError('Destination not found');
-    return updated;
+    return prisma.destination.update({ where: { id }, data });
   }
 
   async addMedia(
     destinationId: string,
     payload: { url: string; caption?: string; sortOrder: number }
   ) {
-    const exists = await DestinationModel.exists({ _id: destinationId });
+    const exists = await prisma.destination.findUnique({ where: { id: destinationId } });
     if (!exists) throw new NotFoundError('Destination not found');
-    return DestinationMediaModel.create({ destinationId, ...payload });
+    return prisma.destinationMedia.create({
+      data: {
+        destinationId,
+        url: payload.url,
+        caption: payload.caption,
+        sortOrder: payload.sortOrder,
+      },
+    });
   }
 
   async removeMedia(mediaId: string) {
-    const deleted = await DestinationMediaModel.findByIdAndDelete(mediaId);
-    if (!deleted) throw new NotFoundError('Destination media not found');
+    const exists = await prisma.destinationMedia.findUnique({ where: { id: mediaId } });
+    if (!exists) throw new NotFoundError('Destination media not found');
+    await prisma.destinationMedia.delete({ where: { id: mediaId } });
     return { deleted: true };
   }
 }

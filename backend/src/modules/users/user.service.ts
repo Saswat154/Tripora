@@ -1,15 +1,23 @@
 import argon2 from 'argon2';
-import { UserModel, UserStatus } from './user.model';
+import { Prisma, UserStatus } from '@prisma/client';
+import { prisma } from '../../config/database';
 import { Permission, UserRole } from '../roles/role.types';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
-import { VendorModel } from '../vendors/vendor.model';
 
 export class UserService {
   async getById(userId: string) {
-    const user = await UserModel.findById(userId).populate('vendorId', 'businessName slug status isInternal');
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        vendor: {
+          select: { id: true, businessName: true, slug: true, status: true, isInternal: true },
+        },
+      },
+    });
     if (!user) throw new NotFoundError('User not found');
-    return user;
+    const { vendor, ...rest } = user;
+    return { ...rest, vendorId: vendor ?? rest.vendorId };
   }
 
   async updateProfile(
@@ -21,34 +29,56 @@ export class UserService {
       preferences?: { currency?: string; newsletterOptIn?: boolean };
     }
   ) {
-    const user = await UserModel.findByIdAndUpdate(
-      userId,
-      { $set: payload },
-      { new: true, runValidators: true }
-    );
-    if (!user) throw new NotFoundError('User not found');
-    return user;
+    const existing = await prisma.user.findUnique({ where: { id: userId } });
+    if (!existing) throw new NotFoundError('User not found');
+
+    const updated = await prisma.user.update({
+      where: { id: userId },
+      data: {
+        name: payload.name,
+        phone: payload.phone,
+        avatarUrl: payload.avatarUrl,
+        preferences: payload.preferences
+          ? (payload.preferences as unknown as Prisma.InputJsonValue)
+          : undefined,
+      },
+    });
+    return updated;
   }
 
   async listUsers(query: Record<string, unknown>) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
-    if (query.role) filter.role = query.role;
-    if (query.status) filter.status = query.status;
+    const where: Prisma.UserWhereInput = {};
+    if (query.role) where.role = query.role as UserRole;
+    if (query.status) where.status = query.status as UserStatus;
     if (query.search) {
-      const rx = new RegExp(String(query.search), 'i');
-      filter.$or = [{ name: rx }, { email: rx }, { phone: rx }];
+      const s = String(query.search);
+      where.OR = [
+        { name: { contains: s, mode: 'insensitive' } },
+        { email: { contains: s, mode: 'insensitive' } },
+        { phone: { contains: s, mode: 'insensitive' } },
+      ];
     }
 
-    const [items, total] = await Promise.all([
-      UserModel.find(filter)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .populate('vendorId', 'businessName slug status isInternal')
-        .lean(),
-      UserModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.user.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+        include: {
+          vendor: {
+            select: { id: true, businessName: true, slug: true, status: true, isInternal: true },
+          },
+        },
+      }),
+      prisma.user.count({ where }),
     ]);
+
+    const items = rows.map(({ vendor, ...rest }) => ({
+      ...rest,
+      vendorId: vendor ?? rest.vendorId,
+    }));
 
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
@@ -61,32 +91,34 @@ export class UserService {
     role: UserRole.ADMIN | UserRole.INTERNAL_VENDOR | UserRole.SUPPORT_AGENT;
     permissions: Permission[];
   }) {
-    const existing = await UserModel.findOne({ email: payload.email.toLowerCase() });
+    const email = payload.email.toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) throw new ConflictError('Email is already registered');
 
-    let vendorId;
+    let vendorId: string | undefined;
     if (payload.role === UserRole.INTERNAL_VENDOR) {
-      const internalVendor = await VendorModel.findOne({ isInternal: true });
+      const internalVendor = await prisma.vendor.findFirst({ where: { isInternal: true } });
       if (!internalVendor) {
         throw new BadRequestError('Internal vendor agency has not been initialized');
       }
-      vendorId = internalVendor._id;
+      vendorId = internalVendor.id;
     }
 
     const passwordHash = await argon2.hash(payload.password, { type: argon2.argon2id });
-    const user = await UserModel.create({
-      name: payload.name,
-      email: payload.email.toLowerCase(),
-      phone: payload.phone,
-      passwordHash,
-      role: payload.role,
-      permissions: payload.permissions,
-      vendorId,
-      status: UserStatus.ACTIVE,
-      isEmailVerified: true,
-      emailVerifiedAt: new Date(),
+    return prisma.user.create({
+      data: {
+        name: payload.name,
+        email,
+        phone: payload.phone,
+        passwordHash,
+        role: payload.role,
+        permissions: payload.permissions,
+        vendorId,
+        status: UserStatus.ACTIVE,
+        isEmailVerified: true,
+        emailVerifiedAt: new Date(),
+      },
     });
-    return user;
   }
 
   async adminUpdateUser(
@@ -97,16 +129,24 @@ export class UserService {
       permissions?: Permission[];
     }
   ) {
-    const user = await UserModel.findById(userId);
+    const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundError('User not found');
-    if (user.role === UserRole.SUPER_ADMIN && payload.status && payload.status !== UserStatus.ACTIVE) {
+    if (
+      user.role === UserRole.SUPER_ADMIN &&
+      payload.status &&
+      payload.status !== UserStatus.ACTIVE
+    ) {
       throw new BadRequestError('Cannot deactivate a SUPER_ADMIN account');
     }
-    if (payload.status) user.status = payload.status;
-    if (payload.role) user.role = payload.role;
-    if (payload.permissions) user.permissions = payload.permissions;
-    await user.save();
-    return user;
+
+    return prisma.user.update({
+      where: { id: userId },
+      data: {
+        status: payload.status,
+        role: payload.role,
+        permissions: payload.permissions,
+      },
+    });
   }
 }
 

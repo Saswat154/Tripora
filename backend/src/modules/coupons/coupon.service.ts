@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { CouponModel, DiscountType } from './coupon.model';
+import { DiscountType, Prisma } from '@prisma/client';
+import { prisma } from '../../config/database';
 import { BadRequestError, NotFoundError } from '../../utils/errors';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
 
@@ -20,28 +21,48 @@ export const createCouponSchema = z.object({
 export const updateCouponSchema = createCouponSchema.partial();
 
 export class CouponService {
-  async create(userId: string, vendorId: string | undefined, isAdmin: boolean, payload: z.infer<typeof createCouponSchema>) {
+  async create(
+    userId: string,
+    vendorId: string | undefined,
+    isAdmin: boolean,
+    payload: z.infer<typeof createCouponSchema>
+  ) {
     const targetVendorId = isAdmin ? payload.vendorId : vendorId;
-    return CouponModel.create({
-      ...payload,
-      code: payload.code.toUpperCase().trim(),
-      vendorId: targetVendorId || undefined,
-      createdBy: userId,
+    return prisma.coupon.create({
+      data: {
+        code: payload.code.toUpperCase().trim(),
+        description: payload.description,
+        vendorId: targetVendorId || null,
+        discountType: payload.discountType,
+        discountValue: payload.discountValue,
+        maxDiscountPaise: payload.maxDiscountPaise,
+        minOrderPaise: payload.minOrderPaise,
+        usageLimit: payload.usageLimit,
+        validFrom: payload.validFrom,
+        validUntil: payload.validUntil,
+        isActive: payload.isActive,
+        createdBy: userId,
+      },
     });
   }
 
   async list(scope: { vendorId?: string; isAdmin: boolean }, query: Record<string, unknown>) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
+    const where: Prisma.CouponWhereInput = {};
     if (!scope.isAdmin && scope.vendorId) {
-      filter.vendorId = scope.vendorId;
+      where.vendorId = scope.vendorId;
     } else if (query.vendorId) {
-      filter.vendorId = query.vendorId;
+      where.vendorId = String(query.vendorId);
     }
 
     const [items, total] = await Promise.all([
-      CouponModel.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-      CouponModel.countDocuments(filter),
+      prisma.coupon.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.coupon.count({ where }),
     ]);
 
     return { items, meta: buildPaginationMeta(total, page, limit) };
@@ -52,9 +73,11 @@ export class CouponService {
     vendorId: string;
     grossSubtotalPaise: number;
   }): Promise<{ couponId: string; code: string; discountPaise: number }> {
-    const coupon = await CouponModel.findOne({
-      code: params.code.toUpperCase().trim(),
-      isActive: true,
+    const coupon = await prisma.coupon.findFirst({
+      where: {
+        code: params.code.toUpperCase().trim(),
+        isActive: true,
+      },
     });
 
     if (!coupon) throw new BadRequestError('Invalid or inactive coupon code');
@@ -64,11 +87,11 @@ export class CouponService {
       throw new BadRequestError('Coupon has expired or is not yet active');
     }
 
-    if (coupon.vendorId && coupon.vendorId.toString() !== params.vendorId) {
+    if (coupon.vendorId && coupon.vendorId !== params.vendorId) {
       throw new BadRequestError('Coupon is not valid for this travel operator');
     }
 
-    if (coupon.usageLimit !== undefined && coupon.usedCount >= coupon.usageLimit) {
+    if (coupon.usageLimit !== null && coupon.usedCount >= coupon.usageLimit) {
       throw new BadRequestError('Coupon usage limit has been reached');
     }
 
@@ -81,7 +104,7 @@ export class CouponService {
     let discountPaise = 0;
     if (coupon.discountType === DiscountType.PERCENTAGE) {
       discountPaise = Math.floor((params.grossSubtotalPaise * coupon.discountValue) / 10000);
-      if (coupon.maxDiscountPaise !== undefined) {
+      if (coupon.maxDiscountPaise !== null) {
         discountPaise = Math.min(discountPaise, coupon.maxDiscountPaise);
       }
     } else {
@@ -89,20 +112,23 @@ export class CouponService {
     }
 
     return {
-      couponId: coupon._id.toString(),
+      couponId: coupon.id,
       code: coupon.code,
       discountPaise,
     };
   }
 
   async update(couponId: string, payload: Record<string, unknown>) {
-    const updated = await CouponModel.findByIdAndUpdate(couponId, { $set: payload }, { new: true });
-    if (!updated) throw new NotFoundError('Coupon not found');
-    return updated;
+    const existing = await prisma.coupon.findUnique({ where: { id: couponId } });
+    if (!existing) throw new NotFoundError('Coupon not found');
+    return prisma.coupon.update({
+      where: { id: couponId },
+      data: payload as Prisma.CouponUpdateInput,
+    });
   }
 
   async getById(couponId: string) {
-    const coupon = await CouponModel.findById(couponId);
+    const coupon = await prisma.coupon.findUnique({ where: { id: couponId } });
     if (!coupon) throw new NotFoundError('Coupon not found');
     return coupon;
   }

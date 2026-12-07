@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { paymentService } from './payment.service';
 import { ForbiddenError } from '../../utils/errors';
-import { PaymentModel } from './payment.model';
+import { prisma } from '../../config/database';
 
 export class PaymentController {
   createOrder = asyncHandler(async (req: Request, res: Response) => {
@@ -19,11 +19,13 @@ export class PaymentController {
   });
 
   reportFailure = asyncHandler(async (req: Request, res: Response) => {
-    const payment = await PaymentModel.findOne({
-      bookingId: req.body.bookingId,
-      razorpayOrderId: req.body.razorpayOrderId,
+    const payment = await prisma.payment.findFirst({
+      where: {
+        bookingId: req.body.bookingId,
+        razorpayOrderId: req.body.razorpayOrderId,
+      },
     });
-    if (payment && payment.customerId.toString() !== req.user!.id) {
+    if (payment && payment.customerId !== req.user!.id) {
       throw new ForbiddenError('Access denied');
     }
     const data = await paymentService.failPaymentAndReleaseHold({

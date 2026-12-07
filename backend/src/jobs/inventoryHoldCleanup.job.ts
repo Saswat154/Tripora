@@ -1,63 +1,60 @@
-import { env } from '../config/env';
-import { withOptionalTransaction } from '../config/database';
-import { HoldStatus, InventoryHoldModel } from '../modules/availability/inventoryHold.model';
-import { TourDepartureModel } from '../modules/departures/departure.model';
 import {
-  BookingModel,
+  BookingActorType,
   BookingPaymentStatus,
   BookingStatus,
-} from '../modules/bookings/booking.model';
+  HoldStatus,
+} from '@prisma/client';
+import { env } from '../config/env';
+import { prisma, withTransaction } from '../config/database';
 import { bookingService } from '../modules/bookings/booking.service';
 import { logger } from '../utils/logger';
 
 /**
  * Explicit background cleanup for expired temporary inventory holds.
- * Never relies on MongoDB TTL auto-deletion, ensuring TourDeparture.heldSeats
- * and unpaid Bookings are released and transitioned atomically.
+ * Atomically marks ACTIVE expired holds as EXPIRED, decrements heldSeats in
+ * PostgreSQL, and transitions unpaid bookings to FAILED.
  */
 export async function cleanupExpiredInventoryHolds(): Promise<number> {
   const now = new Date();
-  const expiredHolds = await InventoryHoldModel.find({
-    status: HoldStatus.ACTIVE,
-    expiresAt: { $lte: now },
-  })
-    .limit(100)
-    .lean();
+  const expiredHolds = await prisma.inventoryHold.findMany({
+    where: {
+      status: HoldStatus.ACTIVE,
+      expiresAt: { lte: now },
+    },
+    take: 100,
+  });
 
   let releasedCount = 0;
 
   for (const hold of expiredHolds) {
     try {
-      await withOptionalTransaction(async (session) => {
-        const updatedHold = await InventoryHoldModel.findOneAndUpdate(
-          { _id: hold._id, status: HoldStatus.ACTIVE },
-          { $set: { status: HoldStatus.EXPIRED, releasedAt: new Date() } },
-          { new: true, session: session ?? undefined }
-        );
+      await withTransaction(async (tx) => {
+        const updated = await tx.inventoryHold.updateMany({
+          where: { id: hold.id, status: HoldStatus.ACTIVE },
+          data: { status: HoldStatus.EXPIRED, releasedAt: new Date() },
+        });
+        if (updated.count === 0) return;
 
-        if (!updatedHold) return; // Already processed concurrently
+        await tx.$executeRaw`
+          UPDATE "tour_departures"
+          SET "held_seats" = GREATEST(0, "held_seats" - ${hold.seats}),
+              "updated_at" = NOW()
+          WHERE "id" = ${hold.departureId}
+        `;
 
-        await TourDepartureModel.updateOne(
-          { _id: updatedHold.departureId, heldSeats: { $gte: updatedHold.seats } },
-          { $inc: { heldSeats: -updatedHold.seats } },
-          { session: session ?? undefined }
-        );
-
-        const booking = await BookingModel.findById(updatedHold.bookingId).session(
-          session ?? null
-        );
+        const booking = await tx.booking.findUnique({ where: { id: hold.bookingId } });
         if (
           booking &&
           (booking.bookingStatus === BookingStatus.PENDING ||
             booking.bookingStatus === BookingStatus.PAYMENT_PENDING)
         ) {
           await bookingService.transitionStatus({
-            bookingId: booking._id,
+            bookingId: booking.id,
             toStatus: BookingStatus.FAILED,
-            actorType: 'SYSTEM',
+            actorType: BookingActorType.SYSTEM,
             reason: 'Inventory hold expired before payment completion',
             paymentStatus: BookingPaymentStatus.FAILED,
-            session,
+            tx,
           });
         }
 
@@ -65,7 +62,7 @@ export async function cleanupExpiredInventoryHolds(): Promise<number> {
       });
     } catch (err) {
       logger.error('Failed to release expired inventory hold', {
-        holdId: hold._id.toString(),
+        holdId: hold.id,
         error: err instanceof Error ? err.message : String(err),
       });
     }

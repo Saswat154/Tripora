@@ -6,6 +6,7 @@ import { env } from './config/env';
 import { globalRateLimiter } from './middleware/rateLimit.middleware';
 import { errorHandler, notFoundHandler } from './middleware/error.middleware';
 import { paymentController } from './modules/payments/payment.controller';
+import { sanitizeAndAlias } from './utils/serialize';
 
 import authRoutes from './modules/auth/auth.routes';
 import userRoutes from './modules/users/user.routes';
@@ -52,7 +53,14 @@ export function createApp() {
   app.use(cookieParser());
   app.use(globalRateLimiter);
 
-  // Mount Razorpay webhook BEFORE express.json() to preserve exact raw request body for HMAC signature verification
+  // Ensure every JSON response strips passwordHash and provides _id alongside SQL id
+  app.use((_req, res, next) => {
+    const originalJson = res.json.bind(res);
+    res.json = (body: unknown) => originalJson(sanitizeAndAlias(body));
+    next();
+  });
+
+  // Mount Razorpay webhook BEFORE express.json() to preserve exact raw request body
   app.post(
     '/api/v1/payments/webhook/razorpay',
     express.raw({ type: 'application/json' }),
@@ -66,6 +74,7 @@ export function createApp() {
     res.json({
       success: true,
       service: 'tripora-api',
+      database: 'postgresql',
       status: 'ok',
       timestamp: new Date().toISOString(),
     });

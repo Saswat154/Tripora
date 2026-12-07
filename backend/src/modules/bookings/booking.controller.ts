@@ -1,9 +1,17 @@
 import { Request, Response } from 'express';
+import { BookingActorType } from '@prisma/client';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { bookingService } from './booking.service';
 import { assertVendorScope, hasAdminAccess } from '../../middleware/rbac.middleware';
 import { Permission, UserRole } from '../roles/role.types';
 import { ForbiddenError } from '../../utils/errors';
+
+function extractId(val: unknown): string {
+  if (typeof val === 'object' && val !== null && 'id' in val) {
+    return String((val as { id: string }).id);
+  }
+  return String(val);
+}
 
 export class BookingController {
   create = asyncHandler(async (req: Request, res: Response) => {
@@ -42,12 +50,8 @@ export class BookingController {
   getDetails = asyncHandler(async (req: Request, res: Response) => {
     const data = await bookingService.getBookingDetails(String(req.params.id));
     const { booking } = data;
-    const customerId =
-      (booking.customerId as unknown as { _id?: { toString(): string } })?._id?.toString() ??
-      String(booking.customerId);
-    const vendorId =
-      (booking.vendorId as unknown as { _id?: { toString(): string } })?._id?.toString() ??
-      String(booking.vendorId);
+    const customerId = extractId(booking.customerId);
+    const vendorId = extractId(booking.vendorId);
 
     const isAdmin =
       hasAdminAccess(req.user, Permission.MANAGE_BOOKINGS) ||
@@ -67,12 +71,8 @@ export class BookingController {
   getDocument = asyncHandler(async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const details = await bookingService.getBookingDetails(id);
-    const customerId =
-      (details.booking.customerId as unknown as { _id?: { toString(): string } })?._id?.toString() ??
-      String(details.booking.customerId);
-    const vendorId =
-      (details.booking.vendorId as unknown as { _id?: { toString(): string } })?._id?.toString() ??
-      String(details.booking.vendorId);
+    const customerId = extractId(details.booking.customerId);
+    const vendorId = extractId(details.booking.vendorId);
 
     const isAdmin = hasAdminAccess(req.user, Permission.MANAGE_BOOKINGS);
     const isVendorOwner =
@@ -91,9 +91,7 @@ export class BookingController {
   cancel = asyncHandler(async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const details = await bookingService.getBookingDetails(id);
-    const vendorId =
-      (details.booking.vendorId as unknown as { _id?: { toString(): string } })?._id?.toString() ??
-      String(details.booking.vendorId);
+    const vendorId = extractId(details.booking.vendorId);
 
     let actorType: 'CUSTOMER' | 'VENDOR' | 'ADMIN' = 'CUSTOMER';
     if (hasAdminAccess(req.user, Permission.MANAGE_BOOKINGS)) {
@@ -119,7 +117,7 @@ export class BookingController {
     const updated = await bookingService.transitionStatus({
       bookingId: String(req.params.id),
       toStatus: req.body.status,
-      actorType: 'ADMIN',
+      actorType: BookingActorType.ADMIN,
       changedBy: req.user!.id,
       reason: req.body.reason,
     });

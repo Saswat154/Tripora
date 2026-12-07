@@ -5,6 +5,13 @@ import { assertVendorScope, hasAdminAccess } from '../../middleware/rbac.middlew
 import { Permission } from '../roles/role.types';
 import { BadRequestError } from '../../utils/errors';
 
+function extractVendorId(vendorIdField: unknown): string {
+  if (typeof vendorIdField === 'object' && vendorIdField !== null && 'id' in vendorIdField) {
+    return String((vendorIdField as { id: string }).id);
+  }
+  return String(vendorIdField);
+}
+
 export class TourController {
   searchPublic = asyncHandler(async (req: Request, res: Response) => {
     const result = await tourService.searchPublicTours(req.query as Record<string, unknown>);
@@ -33,8 +40,7 @@ export class TourController {
 
   getManageTour = asyncHandler(async (req: Request, res: Response) => {
     const tour = await tourService.getTourForManagement(String(req.params.id));
-    const vendorObj = tour.vendorId as unknown as { _id: { toString(): string } };
-    assertVendorScope(req, vendorObj._id.toString(), Permission.MANAGE_TOURS);
+    assertVendorScope(req, extractVendorId(tour.vendorId), Permission.MANAGE_TOURS);
     res.json({ success: true, data: tour });
   });
 
@@ -51,8 +57,7 @@ export class TourController {
   updateTour = asyncHandler(async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const existing = await tourService.getTourForManagement(id);
-    const vendorObj = existing.vendorId as unknown as { _id: { toString(): string } };
-    assertVendorScope(req, vendorObj._id.toString(), Permission.MANAGE_TOURS);
+    assertVendorScope(req, extractVendorId(existing.vendorId), Permission.MANAGE_TOURS);
     const updated = await tourService.updateTour(id, req.body);
     res.json({ success: true, data: updated });
   });
@@ -60,8 +65,7 @@ export class TourController {
   duplicateTour = asyncHandler(async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const existing = await tourService.getTourForManagement(id);
-    const vendorObj = existing.vendorId as unknown as { _id: { toString(): string } };
-    assertVendorScope(req, vendorObj._id.toString(), Permission.MANAGE_TOURS);
+    assertVendorScope(req, extractVendorId(existing.vendorId), Permission.MANAGE_TOURS);
     const copy = await tourService.duplicateTour(id);
     res.status(201).json({ success: true, data: copy });
   });
@@ -69,8 +73,7 @@ export class TourController {
   vendorChangeStatus = asyncHandler(async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const existing = await tourService.getTourForManagement(id);
-    const vendorObj = existing.vendorId as unknown as { _id: { toString(): string } };
-    assertVendorScope(req, vendorObj._id.toString(), Permission.MANAGE_TOURS);
+    assertVendorScope(req, extractVendorId(existing.vendorId), Permission.MANAGE_TOURS);
     const updated = await tourService.vendorChangeStatus(id, req.body.status);
     res.json({ success: true, data: updated });
   });

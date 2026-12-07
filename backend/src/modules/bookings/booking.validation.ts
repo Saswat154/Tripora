@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { BookingStatus } from './booking.model';
+import { BookingStatus } from '@prisma/client';
 
 export const createBookingSchema = z.object({
   tourId: z.string().min(1),

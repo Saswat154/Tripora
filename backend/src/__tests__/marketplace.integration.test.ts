@@ -1,32 +1,48 @@
+import { exec } from 'child_process';
+import { promisify } from 'util';
 import crypto from 'crypto';
 import request from 'supertest';
-import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { PGlite } from '@electric-sql/pglite';
+import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DepartureStatus, HoldStatus, TourStatus } from '@prisma/client';
 import { createApp } from '../app';
-import { connectDatabase, disconnectDatabase } from '../config/database';
+import { connectDatabase, disconnectDatabase, prisma } from '../config/database';
 import { env } from '../config/env';
 import { runSeed } from '../scripts/seed';
-import { TourModel, TourStatus } from '../modules/tours/tour.model';
-import { TourDepartureModel, DepartureStatus } from '../modules/departures/departure.model';
-import { VendorModel } from '../modules/vendors/vendor.model';
-import { InventoryHoldModel, HoldStatus } from '../modules/availability/inventoryHold.model';
-import { CommissionLedgerModel } from '../modules/commissions/commission.model';
-import { BookingModel, BookingStatus } from '../modules/bookings/booking.model';
 import { cleanupExpiredInventoryHolds } from '../jobs/inventoryHoldCleanup.job';
 
-let replSet: MongoMemoryReplSet;
+const execAsync = promisify(exec);
+let pg: PGlite;
+let socketServer: PGLiteSocketServer;
 const app = createApp();
 
-describe('Tripora Marketplace End-to-End Integration', () => {
+describe('Tripora PostgreSQL + Prisma Marketplace End-to-End Integration', () => {
   beforeAll(async () => {
-    replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-    await connectDatabase(replSet.getUri());
+    pg = new PGlite();
+    await pg.waitReady;
+    socketServer = new PGLiteSocketServer({
+      db: pg,
+      host: '127.0.0.1',
+      port: 0,
+      maxConnections: 25,
+    });
+    await socketServer.start();
+    const databaseUrl = `postgresql://postgres:postgres@${socketServer.getServerConn()}/postgres?sslmode=disable`;
+    process.env.DATABASE_URL = databaseUrl;
+
+    await execAsync('npx prisma db push --skip-generate', {
+      env: { ...process.env, DATABASE_URL: databaseUrl },
+    });
+
+    await connectDatabase(databaseUrl);
     await runSeed();
   });
 
   afterAll(async () => {
     await disconnectDatabase();
-    if (replSet) await replSet.stop();
+    if (socketServer) await socketServer.stop();
+    if (pg) await pg.close();
   });
 
   it('enforces refresh token rotation and detects token reuse', async () => {
@@ -52,13 +68,11 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     const secondRefresh = rotated.body.data.refreshToken;
     expect(secondRefresh).not.toBe(firstRefresh);
 
-    // Replaying the revoked firstRefresh must trigger reuse detection and revoke family
     const replay = await request(app)
       .post('/api/v1/auth/refresh')
       .send({ refreshToken: firstRefresh });
     expect(replay.status).toBe(401);
 
-    // Even secondRefresh in the compromised family should now be revoked
     const afterReuse = await request(app)
       .post('/api/v1/auth/refresh')
       .send({ refreshToken: secondRefresh });
@@ -74,20 +88,17 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     expect(vendorFlags).toContain(true);
     expect(vendorFlags).toContain(false);
 
-    // Log in as external vendor 1 (Himalayan)
     const himalayanLogin = await request(app).post('/api/v1/auth/login').send({
       email: 'vendor@himalayan.in',
       password: 'Tripora@2026',
     });
     const himalayanToken = himalayanLogin.body.data.accessToken;
 
-    // Find a tour belonging to Malabar Escapes (vendor 2)
-    const malabarVendor = await VendorModel.findOne({ slug: 'malabar-escapes' });
-    const malabarTour = await TourModel.findOne({ vendorId: malabarVendor!._id });
+    const malabarVendor = await prisma.vendor.findUnique({ where: { slug: 'malabar-escapes' } });
+    const malabarTour = await prisma.tour.findFirst({ where: { vendorId: malabarVendor!.id } });
 
-    // Attempting to modify Malabar's tour using Himalayan's token must return 403
     const idorAttempt = await request(app)
-      .patch(`/api/v1/tours/${malabarTour!._id.toString()}`)
+      .patch(`/api/v1/tours/${malabarTour!.id}`)
       .set('Authorization', `Bearer ${himalayanToken}`)
       .send({ title: 'Hacked Title' });
     expect(idorAttempt.status).toBe(403);
@@ -100,30 +111,33 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     });
     const token = customerLogin.body.data.accessToken;
 
-    const tour = await TourModel.findOne({
-      slug: 'ladakh-trans-himalayan-overland-expedition',
-      status: TourStatus.PUBLISHED,
+    const tour = await prisma.tour.findFirst({
+      where: {
+        slug: 'ladakh-trans-himalayan-overland-expedition',
+        status: TourStatus.PUBLISHED,
+      },
     });
     expect(tour).toBeTruthy();
 
-    // Create a fresh departure with strictly 4 total seats
-    const departure = await TourDepartureModel.create({
-      tourId: tour!._id,
-      vendorId: tour!.vendorId,
-      startDate: new Date(Date.now() + 30 * 86400 * 1000),
-      endDate: new Date(Date.now() + 36 * 86400 * 1000),
-      totalCapacity: 4,
-      confirmedSeats: 0,
-      heldSeats: 0,
-      adultPricePaise: tour!.adultPricePaise,
-      childPricePaise: tour!.childPricePaise,
-      status: DepartureStatus.OPEN,
-      bookingCutoff: new Date(Date.now() + 28 * 86400 * 1000),
+    const departure = await prisma.tourDeparture.create({
+      data: {
+        tourId: tour!.id,
+        vendorId: tour!.vendorId,
+        startDate: new Date(Date.now() + 30 * 86400 * 1000),
+        endDate: new Date(Date.now() + 36 * 86400 * 1000),
+        totalCapacity: 4,
+        confirmedSeats: 0,
+        heldSeats: 0,
+        adultPricePaise: tour!.adultPricePaise,
+        childPricePaise: tour!.childPricePaise,
+        status: DepartureStatus.OPEN,
+        bookingCutoff: new Date(Date.now() + 28 * 86400 * 1000),
+      },
     });
 
     const buildPayload = (key: string) => ({
-      tourId: tour!._id.toString(),
-      departureId: departure._id.toString(),
+      tourId: tour!.id,
+      departureId: departure.id,
       adultsCount: 3,
       childrenCount: 0,
       leadContact: { name: 'Ananya', email: 'traveler@tripora.in', phone: '+919900112233' },
@@ -137,7 +151,6 @@ describe('Tripora Marketplace End-to-End Integration', () => {
       idempotencyKey: key,
     });
 
-    // Fire two concurrent booking requests for 3 seats each (6 > 4 capacity)
     const [resA, resB] = await Promise.all([
       request(app)
         .post('/api/v1/bookings')
@@ -153,18 +166,16 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     expect(statuses).toEqual([201, 409]);
 
     const winningBooking = resA.status === 201 ? resA.body.data : resB.body.data;
-    const winningKey =
-      resA.status === 201 ? 'concurrent-key-a' : 'concurrent-key-b';
+    const winningKey = resA.status === 201 ? 'concurrent-key-a' : 'concurrent-key-b';
 
-    // Replaying the winning idempotency key must return the exact same booking and NOT double-reserve seats
     const replayRes = await request(app)
       .post('/api/v1/bookings')
       .set('Authorization', `Bearer ${token}`)
       .send(buildPayload(winningKey));
     expect(replayRes.status).toBe(201);
-    expect(replayRes.body.data._id).toBe(winningBooking._id);
+    expect(replayRes.body.data.id).toBe(winningBooking.id);
 
-    const depAfter = await TourDepartureModel.findById(departure._id);
+    const depAfter = await prisma.tourDeparture.findUnique({ where: { id: departure.id } });
     expect(depAfter!.heldSeats).toBe(3);
     expect(depAfter!.confirmedSeats).toBe(0);
   });
@@ -176,27 +187,25 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     });
     const customerToken = customerLogin.body.data.accessToken;
 
-    const tour = await TourModel.findOne({ slug: 'ladakh-trans-himalayan-overland-expedition' });
-    const departure = await TourDepartureModel.findOne({
-      tourId: tour!._id,
-      totalCapacity: 4,
+    const tour = await prisma.tour.findUnique({
+      where: { slug: 'ladakh-trans-himalayan-overland-expedition' },
+    });
+    const departure = await prisma.tourDeparture.findFirst({
+      where: { tourId: tour!.id, totalCapacity: 4 },
     });
 
-    // Release previous hold by grabbing the active booking & creating order + webhook on it
-    const activeBooking = await BookingModel.findOne({
-      departureId: departure!._id,
-      bookingStatus: BookingStatus.PENDING,
+    const activeBooking = await prisma.booking.findFirst({
+      where: { departureId: departure!.id, bookingStatus: 'PENDING' },
     });
     expect(activeBooking).toBeTruthy();
 
     const orderRes = await request(app)
       .post('/api/v1/payments/create-order')
       .set('Authorization', `Bearer ${customerToken}`)
-      .send({ bookingId: activeBooking!._id.toString() });
+      .send({ bookingId: activeBooking!.id });
     expect(orderRes.status).toBe(201);
     const { razorpayOrderId } = orderRes.body.data;
 
-    // Simulate signed Razorpay webhook on raw JSON body
     const webhookBody = JSON.stringify({
       event: 'payment.captured',
       payload: {
@@ -214,7 +223,6 @@ describe('Tripora Marketplace End-to-End Integration', () => {
       .update(webhookBody)
       .digest('hex');
 
-    // Invalid signature must fail
     const badSigRes = await request(app)
       .post('/api/v1/payments/webhook/razorpay')
       .set('Content-Type', 'application/json')
@@ -222,7 +230,6 @@ describe('Tripora Marketplace End-to-End Integration', () => {
       .send(webhookBody);
     expect(badSigRes.status).toBe(401);
 
-    // Valid signature confirms booking
     const goodWebhook = await request(app)
       .post('/api/v1/payments/webhook/razorpay')
       .set('Content-Type', 'application/json')
@@ -232,7 +239,6 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     expect(goodWebhook.status).toBe(200);
     expect(goodWebhook.body.data.deduplicated).toBe(false);
 
-    // Duplicate webhook event must be deduplicated cleanly
     const dupWebhook = await request(app)
       .post('/api/v1/payments/webhook/razorpay')
       .set('Content-Type', 'application/json')
@@ -242,29 +248,31 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     expect(dupWebhook.status).toBe(200);
     expect(dupWebhook.body.data.deduplicated).toBe(true);
 
-    const confirmedDep = await TourDepartureModel.findById(departure!._id);
+    const confirmedDep = await prisma.tourDeparture.findUnique({ where: { id: departure!.id } });
     expect(confirmedDep!.confirmedSeats).toBe(3);
     expect(confirmedDep!.heldSeats).toBe(0);
 
-    const ledgerEntries = await CommissionLedgerModel.find({
-      bookingId: activeBooking!._id,
+    const ledgerEntries = await prisma.commissionLedger.findMany({
+      where: { bookingId: activeBooking!.id },
     });
-    expect(ledgerEntries).toHaveLength(2); // Gross credit + 10% platform commission debit
+    expect(ledgerEntries).toHaveLength(2);
 
-    // Vendor edits tour price AFTER booking confirmation -> booking snapshot remains immutable
     const originalTotal = activeBooking!.totalAmountPaise;
-    await TourModel.updateOne({ _id: tour!._id }, { $set: { adultPricePaise: 9999900 } });
-    const bookingAfterTourEdit = await BookingModel.findById(activeBooking!._id);
+    await prisma.tour.update({
+      where: { id: tour!.id },
+      data: { adultPricePaise: 9999900 },
+    });
+    const bookingAfterTourEdit = await prisma.booking.findUnique({
+      where: { id: activeBooking!.id },
+    });
     expect(bookingAfterTourEdit!.totalAmountPaise).toBe(originalTotal);
 
-    // Confirmation voucher available for confirmed booking
     const docRes = await request(app)
-      .get(`/api/v1/bookings/${activeBooking!._id.toString()}/document`)
+      .get(`/api/v1/bookings/${activeBooking!.id}/document`)
       .set('Authorization', `Bearer ${customerToken}`);
     expect(docRes.status).toBe(200);
     expect(docRes.body.data.bookingReference).toBe(activeBooking!.bookingReference);
 
-    // Vendor requests payout & Admin must supply providerPayoutId to complete
     const vendorLogin = await request(app).post('/api/v1/auth/login').send({
       email: 'vendor@himalayan.in',
       password: 'Tripora@2026',
@@ -276,9 +284,8 @@ describe('Tripora Marketplace End-to-End Integration', () => {
       .set('Authorization', `Bearer ${vendorToken}`)
       .send({ amountPaise: 500000 });
     expect(payoutReq.status).toBe(201);
-    const payoutId = payoutReq.body.data._id;
+    const payoutId = payoutReq.body.data.id;
 
-    // Ops admin WITHOUT MANAGE_PAYOUTS must be rejected
     const opsLogin = await request(app).post('/api/v1/auth/login').send({
       email: 'ops@tripora.in',
       password: 'Tripora@2026',
@@ -289,7 +296,6 @@ describe('Tripora Marketplace End-to-End Integration', () => {
       .send({ status: 'COMPLETED', providerPayoutId: 'utr_123' });
     expect(forbiddenPayout.status).toBe(403);
 
-    // Super Admin cannot complete without providerPayoutId
     const superLogin = await request(app).post('/api/v1/auth/login').send({
       email: 'admin@tripora.in',
       password: 'Tripora@2026',
@@ -317,27 +323,31 @@ describe('Tripora Marketplace End-to-End Integration', () => {
     });
     const customerToken = customerLogin.body.data.accessToken;
 
-    const tour = await TourModel.findOne({ slug: 'royal-rajasthan-heritage-lake-palaces' });
-    const departure = await TourDepartureModel.create({
-      tourId: tour!._id,
-      vendorId: tour!.vendorId,
-      startDate: new Date(Date.now() + 45 * 86400 * 1000),
-      endDate: new Date(Date.now() + 50 * 86400 * 1000),
-      totalCapacity: 5,
-      confirmedSeats: 0,
-      heldSeats: 0,
-      adultPricePaise: tour!.adultPricePaise,
-      childPricePaise: tour!.childPricePaise,
-      status: DepartureStatus.OPEN,
-      bookingCutoff: new Date(Date.now() + 43 * 86400 * 1000),
+    const tour = await prisma.tour.findUnique({
+      where: { slug: 'royal-rajasthan-heritage-lake-palaces' },
+    });
+    const departure = await prisma.tourDeparture.create({
+      data: {
+        tourId: tour!.id,
+        vendorId: tour!.vendorId,
+        startDate: new Date(Date.now() + 45 * 86400 * 1000),
+        endDate: new Date(Date.now() + 50 * 86400 * 1000),
+        totalCapacity: 5,
+        confirmedSeats: 0,
+        heldSeats: 0,
+        adultPricePaise: tour!.adultPricePaise,
+        childPricePaise: tour!.childPricePaise,
+        status: DepartureStatus.OPEN,
+        bookingCutoff: new Date(Date.now() + 43 * 86400 * 1000),
+      },
     });
 
     const bRes = await request(app)
       .post('/api/v1/bookings')
       .set('Authorization', `Bearer ${customerToken}`)
       .send({
-        tourId: tour!._id.toString(),
-        departureId: departure._id.toString(),
+        tourId: tour!.id,
+        departureId: departure.id,
         adultsCount: 2,
         childrenCount: 0,
         leadContact: { name: 'Ananya', email: 'traveler@tripora.in', phone: '+919900112233' },
@@ -350,24 +360,23 @@ describe('Tripora Marketplace End-to-End Integration', () => {
         idempotencyKey: 'expiry-worker-test-key',
       });
     expect(bRes.status).toBe(201);
-    const bookingId = bRes.body.data._id;
+    const bookingId = bRes.body.data.id;
 
-    // Force hold expiration in the past
-    await InventoryHoldModel.updateOne(
-      { bookingId },
-      { $set: { expiresAt: new Date(Date.now() - 60000) } }
-    );
+    await prisma.inventoryHold.update({
+      where: { bookingId },
+      data: { expiresAt: new Date(Date.now() - 60000) },
+    });
 
     const releasedCount = await cleanupExpiredInventoryHolds();
     expect(releasedCount).toBe(1);
 
-    const depAfter = await TourDepartureModel.findById(departure._id);
+    const depAfter = await prisma.tourDeparture.findUnique({ where: { id: departure.id } });
     expect(depAfter!.heldSeats).toBe(0);
 
-    const holdAfter = await InventoryHoldModel.findOne({ bookingId });
+    const holdAfter = await prisma.inventoryHold.findUnique({ where: { bookingId } });
     expect(holdAfter!.status).toBe(HoldStatus.EXPIRED);
 
-    const bookingAfter = await BookingModel.findById(bookingId);
-    expect(bookingAfter!.bookingStatus).toBe(BookingStatus.FAILED);
+    const bookingAfter = await prisma.booking.findUnique({ where: { id: bookingId } });
+    expect(bookingAfter!.bookingStatus).toBe('FAILED');
   });
 });

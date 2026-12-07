@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { CategoryModel } from './category.model';
+import { Prisma } from '@prisma/client';
+import { prisma } from '../../config/database';
 import { NotFoundError } from '../../utils/errors';
 import { slugify } from '../../utils/pagination';
 
@@ -16,23 +17,34 @@ export const updateCategorySchema = createCategorySchema.partial();
 
 export class CategoryService {
   async list(includeInactive = false) {
-    const filter = includeInactive ? {} : { isActive: true };
-    return CategoryModel.find(filter).sort({ sortOrder: 1, name: 1 }).lean();
+    return prisma.category.findMany({
+      where: includeInactive ? undefined : { isActive: true },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+    });
   }
 
   async create(payload: z.infer<typeof createCategorySchema>) {
-    return CategoryModel.create({
-      ...payload,
-      slug: slugify(payload.name),
+    return prisma.category.create({
+      data: {
+        name: payload.name,
+        slug: slugify(payload.name),
+        description: payload.description,
+        imageUrl: payload.imageUrl || null,
+        iconName: payload.iconName,
+        isActive: payload.isActive,
+        sortOrder: payload.sortOrder,
+      },
     });
   }
 
   async update(id: string, payload: z.infer<typeof updateCategorySchema>) {
-    const data: Record<string, unknown> = { ...payload };
+    const existing = await prisma.category.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundError('Category not found');
+
+    const data: Prisma.CategoryUpdateInput = { ...payload };
     if (payload.name) data.slug = slugify(payload.name);
-    const updated = await CategoryModel.findByIdAndUpdate(id, { $set: data }, { new: true });
-    if (!updated) throw new NotFoundError('Category not found');
-    return updated;
+    if (payload.imageUrl === '') data.imageUrl = null;
+    return prisma.category.update({ where: { id }, data });
   }
 }
 

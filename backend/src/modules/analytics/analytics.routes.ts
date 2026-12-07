@@ -1,122 +1,131 @@
-import mongoose from 'mongoose';
 import { Request, Response, Router } from 'express';
+import { BookingStatus, TourStatus, VendorStatus } from '@prisma/client';
+import { prisma } from '../../config/database';
 import { authenticate } from '../../middleware/auth.middleware';
 import { authorize } from '../../middleware/rbac.middleware';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { Permission, UserRole } from '../roles/role.types';
-import { BookingModel, BookingStatus } from '../bookings/booking.model';
-import { TourModel, TourStatus } from '../tours/tour.model';
-import { VendorModel, VendorStatus } from '../vendors/vendor.model';
-import { UserModel } from '../users/user.model';
-import { TourDepartureModel } from '../departures/departure.model';
 import { commissionService } from '../commissions/commission.service';
 
 export class AnalyticsService {
   async getPlatformOverview() {
     const [
-      revenueAgg,
-      bookingsByStatus,
+      confirmedBookingsList,
+      bookingsByStatusRaw,
       totalUsers,
-      totalVendors,
+      approvedVendors,
       pendingVendors,
       publishedTours,
       pendingTours,
-      monthlyRevenue,
-      topVendors,
     ] = await Promise.all([
-      BookingModel.aggregate([
-        {
-          $match: {
-            bookingStatus: { $in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
-          },
+      prisma.booking.findMany({
+        where: {
+          bookingStatus: { in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
         },
-        {
-          $group: {
-            _id: null,
-            gmvPaise: { $sum: '$totalAmountPaise' },
-            commissionPaise: { $sum: '$commissionSnapshot.commissionAmountPaise' },
-            vendorNetPaise: { $sum: '$commissionSnapshot.vendorNetPaise' },
-            confirmedBookings: { $sum: 1 },
-            totalTravelers: { $sum: '$totalSeats' },
-          },
+        select: {
+          vendorId: true,
+          totalAmountPaise: true,
+          totalSeats: true,
+          commissionSnapshot: true,
+          createdAt: true,
+          vendor: { select: { businessName: true, isInternal: true } },
         },
-      ]),
-      BookingModel.aggregate([
-        { $group: { _id: '$bookingStatus', count: { $sum: 1 } } },
-      ]),
-      UserModel.countDocuments(),
-      VendorModel.countDocuments({ status: VendorStatus.APPROVED }),
-      VendorModel.countDocuments({ status: VendorStatus.PENDING }),
-      TourModel.countDocuments({ status: TourStatus.PUBLISHED }),
-      TourModel.countDocuments({ status: TourStatus.PENDING_APPROVAL }),
-      BookingModel.aggregate([
-        {
-          $match: {
-            bookingStatus: { $in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
-          },
-        },
-        {
-          $group: {
-            _id: {
-              year: { $year: '$createdAt' },
-              month: { $month: '$createdAt' },
-            },
-            gmvPaise: { $sum: '$totalAmountPaise' },
-            commissionPaise: { $sum: '$commissionSnapshot.commissionAmountPaise' },
-            bookings: { $sum: 1 },
-          },
-        },
-        { $sort: { '_id.year': 1, '_id.month': 1 } },
-        { $limit: 12 },
-      ]),
-      BookingModel.aggregate([
-        {
-          $match: {
-            bookingStatus: { $in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
-          },
-        },
-        {
-          $group: {
-            _id: '$vendorId',
-            gmvPaise: { $sum: '$totalAmountPaise' },
-            bookings: { $sum: 1 },
-          },
-        },
-        { $sort: { gmvPaise: -1 } },
-        { $limit: 5 },
-        {
-          $lookup: {
-            from: 'vendors',
-            localField: '_id',
-            foreignField: '_id',
-            as: 'vendor',
-          },
-        },
-        { $unwind: '$vendor' },
-        {
-          $project: {
-            vendorId: '$_id',
-            businessName: '$vendor.businessName',
-            isInternal: '$vendor.isInternal',
-            gmvPaise: 1,
-            bookings: 1,
-          },
-        },
-      ]),
+      }),
+      prisma.booking.groupBy({
+        by: ['bookingStatus'],
+        _count: { bookingStatus: true },
+      }),
+      prisma.user.count(),
+      prisma.vendor.count({ where: { status: VendorStatus.APPROVED } }),
+      prisma.vendor.count({ where: { status: VendorStatus.PENDING } }),
+      prisma.tour.count({ where: { status: TourStatus.PUBLISHED } }),
+      prisma.tour.count({ where: { status: TourStatus.PENDING_APPROVAL } }),
     ]);
 
-    return {
-      totals: revenueAgg[0] ?? {
+    let gmvPaise = 0;
+    let commissionPaise = 0;
+    let vendorNetPaise = 0;
+    let totalTravelers = 0;
+
+    const monthMap = new Map<
+      string,
+      { year: number; month: number; gmvPaise: number; commissionPaise: number; bookings: number }
+    >();
+    const vendorMap = new Map<
+      string,
+      { vendorId: string; businessName: string; isInternal: boolean; gmvPaise: number; bookings: number }
+    >();
+
+    for (const b of confirmedBookingsList) {
+      const snap = b.commissionSnapshot as {
+        commissionAmountPaise?: number;
+        vendorNetPaise?: number;
+      };
+      const comm = snap?.commissionAmountPaise ?? 0;
+      const vNet = snap?.vendorNetPaise ?? 0;
+
+      gmvPaise += b.totalAmountPaise;
+      commissionPaise += comm;
+      vendorNetPaise += vNet;
+      totalTravelers += b.totalSeats;
+
+      const d = b.createdAt;
+      const key = `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}`;
+      const m = monthMap.get(key) ?? {
+        year: d.getUTCFullYear(),
+        month: d.getUTCMonth() + 1,
         gmvPaise: 0,
         commissionPaise: 0,
-        vendorNetPaise: 0,
-        confirmedBookings: 0,
-        totalTravelers: 0,
+        bookings: 0,
+      };
+      m.gmvPaise += b.totalAmountPaise;
+      m.commissionPaise += comm;
+      m.bookings += 1;
+      monthMap.set(key, m);
+
+      const v = vendorMap.get(b.vendorId) ?? {
+        vendorId: b.vendorId,
+        businessName: b.vendor.businessName,
+        isInternal: b.vendor.isInternal,
+        gmvPaise: 0,
+        bookings: 0,
+      };
+      v.gmvPaise += b.totalAmountPaise;
+      v.bookings += 1;
+      vendorMap.set(b.vendorId, v);
+    }
+
+    const monthlyRevenue = Array.from(monthMap.values())
+      .sort((a, b) => a.year - b.year || a.month - b.month)
+      .slice(0, 12)
+      .map((m) => ({
+        _id: { year: m.year, month: m.month },
+        gmvPaise: m.gmvPaise,
+        commissionPaise: m.commissionPaise,
+        bookings: m.bookings,
+      }));
+
+    const topVendors = Array.from(vendorMap.values())
+      .sort((a, b) => b.gmvPaise - a.gmvPaise)
+      .slice(0, 5);
+
+    const bookingsByStatus = bookingsByStatusRaw.map((row) => ({
+      _id: row.bookingStatus,
+      count: row._count.bookingStatus,
+    }));
+
+    return {
+      totals: {
+        gmvPaise,
+        commissionPaise,
+        vendorNetPaise,
+        confirmedBookings: confirmedBookingsList.length,
+        totalTravelers,
       },
       bookingsByStatus,
       counts: {
         totalUsers,
-        approvedVendors: totalVendors,
+        approvedVendors,
         pendingVendors,
         publishedTours,
         pendingTours,
@@ -127,43 +136,41 @@ export class AnalyticsService {
   }
 
   async getVendorOverview(vendorId: string) {
-    const objectId = new mongoose.Types.ObjectId(vendorId);
-    const [bookingAgg, activeTours, upcomingDepartures, balanceSummary, recentBookings] =
+    const [confirmedAgg, activeTours, upcomingDepartures, balanceSummary, recentBookings] =
       await Promise.all([
-        BookingModel.aggregate([
-          {
-            $match: {
-              vendorId: objectId,
-              bookingStatus: { $in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
-            },
+        prisma.booking.aggregate({
+          where: {
+            vendorId,
+            bookingStatus: { in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
           },
-          {
-            $group: {
-              _id: null,
-              totalRevenuePaise: { $sum: '$totalAmountPaise' },
-              confirmedBookings: { $sum: 1 },
-              totalTravelers: { $sum: '$totalSeats' },
-            },
-          },
-        ]),
-        TourModel.countDocuments({ vendorId: objectId, status: TourStatus.PUBLISHED }),
-        TourDepartureModel.countDocuments({
-          vendorId: objectId,
-          startDate: { $gte: new Date() },
+          _sum: { totalAmountPaise: true, totalSeats: true },
+          _count: { id: true },
+        }),
+        prisma.tour.count({ where: { vendorId, status: TourStatus.PUBLISHED } }),
+        prisma.tourDeparture.count({
+          where: { vendorId, startDate: { gte: new Date() } },
         }),
         commissionService.getVendorBalanceSummary(vendorId),
-        BookingModel.find({ vendorId: objectId })
-          .sort({ createdAt: -1 })
-          .limit(5)
-          .select('bookingReference tourSnapshot totalAmountPaise bookingStatus createdAt')
-          .lean(),
+        prisma.booking.findMany({
+          where: { vendorId },
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: {
+            id: true,
+            bookingReference: true,
+            tourSnapshot: true,
+            totalAmountPaise: true,
+            bookingStatus: true,
+            createdAt: true,
+          },
+        }),
       ]);
 
     return {
-      metrics: bookingAgg[0] ?? {
-        totalRevenuePaise: 0,
-        confirmedBookings: 0,
-        totalTravelers: 0,
+      metrics: {
+        totalRevenuePaise: confirmedAgg._sum.totalAmountPaise ?? 0,
+        confirmedBookings: confirmedAgg._count.id,
+        totalTravelers: confirmedAgg._sum.totalSeats ?? 0,
       },
       activeTours,
       upcomingDepartures,
@@ -173,27 +180,52 @@ export class AnalyticsService {
   }
 
   async getVendorCustomers(vendorId: string) {
-    const objectId = new mongoose.Types.ObjectId(vendorId);
-    return BookingModel.aggregate([
-      {
-        $match: {
-          vendorId: objectId,
-          bookingStatus: { $in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
-        },
+    const bookings = await prisma.booking.findMany({
+      where: {
+        vendorId,
+        bookingStatus: { in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
       },
-      {
-        $group: {
-          _id: '$customerId',
-          bookingsCount: { $sum: 1 },
-          totalSpentPaise: { $sum: '$totalAmountPaise' },
-          totalSeats: { $sum: '$totalSeats' },
-          lastBookedAt: { $max: '$createdAt' },
-          leadContact: { $first: '$leadContact' },
-        },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        customerId: true,
+        totalAmountPaise: true,
+        totalSeats: true,
+        createdAt: true,
+        leadContact: true,
       },
-      { $sort: { lastBookedAt: -1 } },
-      { $limit: 100 },
-    ]);
+    });
+
+    const customerMap = new Map<
+      string,
+      {
+        _id: string;
+        bookingsCount: number;
+        totalSpentPaise: number;
+        totalSeats: number;
+        lastBookedAt: Date;
+        leadContact: unknown;
+      }
+    >();
+
+    for (const b of bookings) {
+      const existing = customerMap.get(b.customerId) ?? {
+        _id: b.customerId,
+        bookingsCount: 0,
+        totalSpentPaise: 0,
+        totalSeats: 0,
+        lastBookedAt: b.createdAt,
+        leadContact: b.leadContact,
+      };
+      existing.bookingsCount += 1;
+      existing.totalSpentPaise += b.totalAmountPaise;
+      existing.totalSeats += b.totalSeats;
+      if (b.createdAt > existing.lastBookedAt) existing.lastBookedAt = b.createdAt;
+      customerMap.set(b.customerId, existing);
+    }
+
+    return Array.from(customerMap.values())
+      .sort((a, b) => b.lastBookedAt.getTime() - a.lastBookedAt.getTime())
+      .slice(0, 100);
   }
 }
 

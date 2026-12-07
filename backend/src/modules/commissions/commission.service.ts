@@ -1,34 +1,26 @@
-import mongoose, { ClientSession, Types } from 'mongoose';
-import {
-  BalanceBucket,
-  CommissionLedgerModel,
-  LedgerEntryType,
-} from './commission.model';
+import { BalanceBucket, LedgerEntryType, PayoutStatus, Prisma } from '@prisma/client';
+import { DbClient, prisma } from '../../config/database';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
-import { PayoutModel, PayoutStatus } from '../payouts/payout.model';
 
 export class CommissionService {
-  /**
-   * Append-only ledger recording upon confirmed booking payment.
-   * All monetary values are integer paise.
-   */
   async recordBookingEarnings(params: {
-    vendorId: string | Types.ObjectId;
-    bookingId: string | Types.ObjectId;
+    vendorId: string;
+    bookingId: string;
     bookingReference: string;
     commissionableAmountPaise: number;
     commissionRateBps: number;
     commissionAmountPaise: number;
-    session?: ClientSession | null;
+    tx: DbClient;
   }) {
-    const existing = await CommissionLedgerModel.findOne({
-      bookingId: params.bookingId,
-      entryType: LedgerEntryType.BOOKING_GROSS_CREDIT,
-    }).session(params.session ?? null);
+    const existing = await params.tx.commissionLedger.findFirst({
+      where: {
+        bookingId: params.bookingId,
+        entryType: LedgerEntryType.BOOKING_GROSS_CREDIT,
+      },
+    });
+    if (existing) return;
 
-    if (existing) return; // Idempotent guard
-
-    const entries = [
+    const entries: Prisma.CommissionLedgerCreateManyInput[] = [
       {
         vendorId: params.vendorId,
         bookingId: params.bookingId,
@@ -52,32 +44,27 @@ export class CommissionService {
       });
     }
 
-    await CommissionLedgerModel.create(entries, {
-      session: params.session ?? undefined,
-      ordered: true,
-    });
+    await params.tx.commissionLedger.createMany({ data: entries });
   }
 
-  /**
-   * Append-only ledger reversal upon refund.
-   */
   async recordRefundReversal(params: {
-    vendorId: string | Types.ObjectId;
-    bookingId: string | Types.ObjectId;
-    refundId: string | Types.ObjectId;
+    vendorId: string;
+    bookingId: string;
+    refundId: string;
     bookingReference: string;
     refundAmountPaise: number;
     commissionReversalPaise: number;
-    session?: ClientSession | null;
+    tx: DbClient;
   }) {
-    const existing = await CommissionLedgerModel.findOne({
-      refundId: params.refundId,
-      entryType: LedgerEntryType.REFUND_DEBIT,
-    }).session(params.session ?? null);
-
+    const existing = await params.tx.commissionLedger.findFirst({
+      where: {
+        refundId: params.refundId,
+        entryType: LedgerEntryType.REFUND_DEBIT,
+      },
+    });
     if (existing) return;
 
-    const entries: Record<string, unknown>[] = [
+    const entries: Prisma.CommissionLedgerCreateManyInput[] = [
       {
         vendorId: params.vendorId,
         bookingId: params.bookingId,
@@ -101,44 +88,31 @@ export class CommissionService {
       });
     }
 
-    await CommissionLedgerModel.create(entries, {
-      session: params.session ?? undefined,
-      ordered: true,
-    });
+    await params.tx.commissionLedger.createMany({ data: entries });
   }
 
   async getVendorBalanceSummary(vendorId: string) {
-    const objectId = new mongoose.Types.ObjectId(vendorId);
-
     const [ledgerAgg, payoutAgg] = await Promise.all([
-      CommissionLedgerModel.aggregate([
-        { $match: { vendorId: objectId } },
-        {
-          $group: {
-            _id: '$entryType',
-            totalPaise: { $sum: '$amountPaise' },
-          },
-        },
-      ]),
-      PayoutModel.aggregate([
-        { $match: { vendorId: objectId } },
-        {
-          $group: {
-            _id: '$status',
-            totalPaise: { $sum: '$amountPaise' },
-          },
-        },
-      ]),
+      prisma.commissionLedger.groupBy({
+        by: ['entryType'],
+        where: { vendorId },
+        _sum: { amountPaise: true },
+      }),
+      prisma.payout.groupBy({
+        by: ['status'],
+        where: { vendorId },
+        _sum: { amountPaise: true },
+      }),
     ]);
 
     const byType = new Map<string, number>();
     for (const row of ledgerAgg) {
-      byType.set(row._id, row.totalPaise);
+      byType.set(row.entryType, row._sum.amountPaise ?? 0);
     }
 
     const byPayoutStatus = new Map<string, number>();
     for (const row of payoutAgg) {
-      byPayoutStatus.set(row._id, row.totalPaise);
+      byPayoutStatus.set(row.status, row._sum.amountPaise ?? 0);
     }
 
     const grossEarningsPaise = byType.get(LedgerEntryType.BOOKING_GROSS_CREDIT) ?? 0;
@@ -183,20 +157,29 @@ export class CommissionService {
     query: Record<string, unknown>
   ) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
-    if (filterScope.vendorId) filter.vendorId = filterScope.vendorId;
-    if (query.entryType) filter.entryType = query.entryType;
+    const where: Prisma.CommissionLedgerWhereInput = {};
+    if (filterScope.vendorId) where.vendorId = filterScope.vendorId;
+    if (query.entryType) where.entryType = query.entryType as LedgerEntryType;
 
-    const [items, total] = await Promise.all([
-      CommissionLedgerModel.find(filter)
-        .populate('vendorId', 'businessName slug isInternal')
-        .populate('bookingId', 'bookingReference totalAmountPaise')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      CommissionLedgerModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.commissionLedger.findMany({
+        where,
+        include: {
+          vendor: { select: { id: true, businessName: true, slug: true, isInternal: true } },
+          booking: { select: { id: true, bookingReference: true, totalAmountPaise: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.commissionLedger.count({ where }),
     ]);
+
+    const items = rows.map(({ vendor, booking, ...rest }) => ({
+      ...rest,
+      vendorId: vendor ?? rest.vendorId,
+      bookingId: booking ?? rest.bookingId,
+    }));
 
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }

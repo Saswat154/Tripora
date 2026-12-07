@@ -1,21 +1,18 @@
 import crypto from 'crypto';
-import { ClientSession, Types } from 'mongoose';
 import {
-  BookingModel,
+  BookingActorType,
   BookingPaymentStatus,
   BookingStatus,
-  IBooking,
-} from './booking.model';
-import { BookingStatusHistoryModel } from './bookingStatusHistory.model';
-import { TourModel, TourStatus } from '../tours/tour.model';
-import { TourDepartureModel } from '../departures/departure.model';
-import { VendorModel, VendorStatus } from '../vendors/vendor.model';
+  HoldStatus,
+  NotificationType,
+  Prisma,
+  TourStatus,
+  VendorStatus,
+} from '@prisma/client';
+import { DbClient, prisma, withTransaction } from '../../config/database';
 import { availabilityService } from '../availability/availability.service';
-import { HoldStatus } from '../availability/inventoryHold.model';
 import { settingsService } from '../settings/settings.service';
 import { couponService } from '../coupons/coupon.service';
-import { CouponModel } from '../coupons/coupon.model';
-import { withOptionalTransaction } from '../../config/database';
 import {
   BadRequestError,
   ConflictError,
@@ -25,7 +22,6 @@ import {
 import { generateReferenceCode } from '../../utils/crypto';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
 import { notificationService } from '../notifications/notification.service';
-import { NotificationType } from '../notifications/notification.model';
 
 const ALLOWED_TRANSITIONS: Record<BookingStatus, BookingStatus[]> = {
   [BookingStatus.PENDING]: [
@@ -63,27 +59,24 @@ export function assertValidBookingTransition(from: BookingStatus, to: BookingSta
 
 export class BookingService {
   async recordStatusHistory(params: {
-    bookingId: string | Types.ObjectId;
+    bookingId: string;
     fromStatus?: BookingStatus;
     toStatus: BookingStatus;
-    changedBy?: string | Types.ObjectId;
-    actorType: 'CUSTOMER' | 'VENDOR' | 'ADMIN' | 'SYSTEM' | 'PAYMENT_WEBHOOK';
+    changedBy?: string;
+    actorType: BookingActorType;
     reason?: string;
-    session?: ClientSession | null;
+    tx: DbClient;
   }) {
-    await BookingStatusHistoryModel.create(
-      [
-        {
-          bookingId: params.bookingId,
-          fromStatus: params.fromStatus,
-          toStatus: params.toStatus,
-          changedBy: params.changedBy,
-          actorType: params.actorType,
-          reason: params.reason,
-        },
-      ],
-      { session: params.session ?? undefined }
-    );
+    await params.tx.bookingStatusHistory.create({
+      data: {
+        bookingId: params.bookingId,
+        fromStatus: params.fromStatus,
+        toStatus: params.toStatus,
+        changedBy: params.changedBy,
+        actorType: params.actorType,
+        reason: params.reason,
+      },
+    });
   }
 
   async createBooking(
@@ -94,7 +87,7 @@ export class BookingService {
       adultsCount: number;
       childrenCount: number;
       leadContact: { name: string; email: string; phone: string };
-      travelers: IBooking['travelers'];
+      travelers: Record<string, unknown>[];
       selectedAddOnIds: string[];
       couponCode?: string;
       acceptTerms: true;
@@ -105,8 +98,11 @@ export class BookingService {
     const idempotencyKey =
       headerIdempotencyKey || payload.idempotencyKey || crypto.randomUUID();
 
-    // Idempotent duplicate check before touching inventory
-    const existing = await BookingModel.findOne({ customerId, idempotencyKey });
+    const existing = await prisma.booking.findUnique({
+      where: {
+        customerId_idempotencyKey: { customerId, idempotencyKey },
+      },
+    });
     if (existing) {
       return existing;
     }
@@ -119,8 +115,8 @@ export class BookingService {
     }
 
     const [tour, departure, settings] = await Promise.all([
-      TourModel.findById(payload.tourId),
-      TourDepartureModel.findById(payload.departureId),
+      prisma.tour.findUnique({ where: { id: payload.tourId } }),
+      prisma.tourDeparture.findUnique({ where: { id: payload.departureId } }),
       settingsService.getSettings(),
     ]);
 
@@ -128,11 +124,11 @@ export class BookingService {
       throw new NotFoundError('Tour package is not available for booking');
     }
 
-    if (!departure || departure.tourId.toString() !== tour._id.toString()) {
+    if (!departure || departure.tourId !== tour.id) {
       throw new NotFoundError('Departure does not belong to this tour');
     }
 
-    const vendor = await VendorModel.findById(tour.vendorId);
+    const vendor = await prisma.vendor.findUnique({ where: { id: tour.vendorId } });
     if (!vendor || vendor.status !== VendorStatus.APPROVED) {
       throw new BadRequestError('Travel vendor is currently unavailable');
     }
@@ -143,22 +139,29 @@ export class BookingService {
       );
     }
 
-    // Calculate pricing in integer minor currency units (paise)
     const adultUnitPaise = departure.adultPricePaise;
     const childUnitPaise = departure.childPricePaise;
     const adultsSubtotalPaise = adultUnitPaise * payload.adultsCount;
     const childrenSubtotalPaise = childUnitPaise * payload.childrenCount;
 
+    const addOnsCatalog = (tour.optionalAddOns ?? []) as {
+      _id?: string;
+      id?: string;
+      name: string;
+      pricePaise: number;
+      perPerson: boolean;
+    }[];
+
     const selectedAddOns = payload.selectedAddOnIds.map((addOnId) => {
-      const found = tour.optionalAddOns.find(
-        (a) => a._id?.toString() === addOnId || a.name === addOnId
+      const found = addOnsCatalog.find(
+        (a) => a._id === addOnId || a.id === addOnId || a.name === addOnId
       );
       if (!found) {
         throw new BadRequestError(`Selected add-on "${addOnId}" does not exist on this tour`);
       }
       const quantity = found.perPerson ? totalSeats : 1;
       return {
-        addOnId: found._id?.toString(),
+        addOnId: found._id ?? found.id,
         name: found.name,
         unitPricePaise: found.pricePaise,
         perPerson: found.perPerson,
@@ -171,17 +174,17 @@ export class BookingService {
     const grossSubtotalPaise = adultsSubtotalPaise + childrenSubtotalPaise + addOnsTotalPaise;
 
     let discountAmountPaise = 0;
-    let couponId: Types.ObjectId | undefined;
+    let couponId: string | undefined;
     let appliedCouponCode: string | undefined;
 
     if (payload.couponCode && payload.couponCode.trim().length > 0) {
       const couponResult = await couponService.validateAndComputeDiscount({
         code: payload.couponCode,
-        vendorId: vendor._id.toString(),
+        vendorId: vendor.id,
         grossSubtotalPaise,
       });
       discountAmountPaise = couponResult.discountPaise;
-      couponId = new Types.ObjectId(couponResult.couponId);
+      couponId = couponResult.couponId;
       appliedCouponCode = couponResult.code;
     }
 
@@ -191,7 +194,7 @@ export class BookingService {
     const totalAmountPaise = commissionableAmountPaise + taxAmountPaise;
 
     const commissionRateBps =
-      vendor.commissionRateBps !== undefined
+      vendor.commissionRateBps !== null
         ? vendor.commissionRateBps
         : vendor.isInternal
           ? settings.internalVendorCommissionBps
@@ -205,232 +208,268 @@ export class BookingService {
     const holdExpiresAt = new Date(Date.now() + settings.holdDurationMinutes * 60 * 1000);
     const bookingReference = generateReferenceCode('TRP');
 
-    const createdBooking = await withOptionalTransaction(async (session) => {
-      const [booking] = await BookingModel.create(
-        [
-          {
-            bookingReference,
-            idempotencyKey,
-            customerId,
-            vendorId: vendor._id,
-            tourId: tour._id,
-            departureId: departure._id,
-            adultsCount: payload.adultsCount,
-            childrenCount: payload.childrenCount,
-            totalSeats,
-            leadContact: payload.leadContact,
-            travelers: payload.travelers,
-            selectedAddOns,
-            tourSnapshot: {
-              title: tour.title,
-              slug: tour.slug,
-              durationDays: tour.durationDays,
-              durationNights: tour.durationNights,
-              pickupLocation: tour.pickupLocation,
-              dropLocation: tour.dropLocation,
-              startDate: departure.startDate,
-              endDate: departure.endDate,
-              coverImageUrl: tour.coverImageUrl,
-            },
-            priceSnapshot: {
-              adultUnitPaise,
-              childUnitPaise,
-              adultsSubtotalPaise,
-              childrenSubtotalPaise,
-              addOnsTotalPaise,
-              grossSubtotalPaise,
-            },
-            taxSnapshot: {
-              taxRateBps,
-              taxAmountPaise,
-            },
-            discountSnapshot: {
-              couponId,
-              couponCode: appliedCouponCode,
-              discountAmountPaise,
-            },
-            commissionSnapshot: {
-              commissionRateBps,
-              commissionableAmountPaise,
-              commissionAmountPaise,
-              vendorNetPaise,
-            },
-            totalAmountPaise,
-            currency: tour.currency || 'INR',
-            paymentStatus: BookingPaymentStatus.PENDING,
-            bookingStatus: BookingStatus.PENDING,
-            cancellationPolicySnapshot: tour.cancellationPolicy,
-            termsAcceptedAt: new Date(),
-            holdExpiresAt,
-          },
-        ],
-        { session: session ?? undefined }
-      );
+    return withTransaction(async (tx) => {
+      const booking = await tx.booking.create({
+        data: {
+          bookingReference,
+          idempotencyKey,
+          customerId,
+          vendorId: vendor.id,
+          tourId: tour.id,
+          departureId: departure.id,
+          adultsCount: payload.adultsCount,
+          childrenCount: payload.childrenCount,
+          totalSeats,
+          leadContact: payload.leadContact as unknown as Prisma.InputJsonValue,
+          travelers: payload.travelers as unknown as Prisma.InputJsonValue,
+          selectedAddOns: selectedAddOns as unknown as Prisma.InputJsonValue,
+          tourSnapshot: {
+            title: tour.title,
+            slug: tour.slug,
+            durationDays: tour.durationDays,
+            durationNights: tour.durationNights,
+            pickupLocation: tour.pickupLocation,
+            dropLocation: tour.dropLocation,
+            startDate: departure.startDate,
+            endDate: departure.endDate,
+            coverImageUrl: tour.coverImageUrl,
+          } as unknown as Prisma.InputJsonValue,
+          priceSnapshot: {
+            adultUnitPaise,
+            childUnitPaise,
+            adultsSubtotalPaise,
+            childrenSubtotalPaise,
+            addOnsTotalPaise,
+            grossSubtotalPaise,
+          } as unknown as Prisma.InputJsonValue,
+          taxSnapshot: {
+            taxRateBps,
+            taxAmountPaise,
+          } as unknown as Prisma.InputJsonValue,
+          discountSnapshot: {
+            couponId,
+            couponCode: appliedCouponCode,
+            discountAmountPaise,
+          } as unknown as Prisma.InputJsonValue,
+          commissionSnapshot: {
+            commissionRateBps,
+            commissionableAmountPaise,
+            commissionAmountPaise,
+            vendorNetPaise,
+          } as unknown as Prisma.InputJsonValue,
+          totalAmountPaise,
+          currency: tour.currency || 'INR',
+          paymentStatus: BookingPaymentStatus.PENDING,
+          bookingStatus: BookingStatus.PENDING,
+          cancellationPolicySnapshot: tour.cancellationPolicy,
+          termsAcceptedAt: new Date(),
+          holdExpiresAt,
+        },
+      });
 
-      try {
-        await availabilityService.reserveSeatsAtomic({
-          departureId: departure._id,
-          bookingId: booking._id,
-          seats: totalSeats,
-          expiresAt: holdExpiresAt,
-          session,
-        });
-      } catch (err) {
-        if (!session) {
-          await BookingModel.deleteOne({ _id: booking._id });
-        }
-        throw err;
-      }
+      await availabilityService.reserveSeatsAtomic({
+        departureId: departure.id,
+        bookingId: booking.id,
+        seats: totalSeats,
+        expiresAt: holdExpiresAt,
+        tx,
+      });
 
       await this.recordStatusHistory({
-        bookingId: booking._id,
+        bookingId: booking.id,
         toStatus: BookingStatus.PENDING,
         changedBy: customerId,
-        actorType: 'CUSTOMER',
+        actorType: BookingActorType.CUSTOMER,
         reason: 'Booking created and temporary inventory hold acquired',
-        session,
+        tx,
       });
 
       return booking;
     });
-
-    return createdBooking;
   }
 
   async transitionStatus(params: {
-    bookingId: string | Types.ObjectId;
+    bookingId: string;
     toStatus: BookingStatus;
-    actorType: 'CUSTOMER' | 'VENDOR' | 'ADMIN' | 'SYSTEM' | 'PAYMENT_WEBHOOK';
+    actorType: BookingActorType;
     changedBy?: string;
     reason?: string;
     paymentStatus?: BookingPaymentStatus;
-    session?: ClientSession | null;
+    tx?: DbClient;
   }) {
-    const booking = await BookingModel.findById(params.bookingId).session(
-      params.session ?? null
-    );
+    const db = params.tx ?? prisma;
+    const booking = await db.booking.findUnique({ where: { id: params.bookingId } });
     if (!booking) throw new NotFoundError('Booking not found');
 
     const prevStatus = booking.bookingStatus;
     assertValidBookingTransition(prevStatus, params.toStatus);
 
-    booking.bookingStatus = params.toStatus;
-    if (params.paymentStatus) booking.paymentStatus = params.paymentStatus;
-    if (params.toStatus === BookingStatus.CONFIRMED && !booking.confirmedAt) {
-      booking.confirmedAt = new Date();
-    }
-    if (params.toStatus === BookingStatus.CANCELLED && !booking.cancelledAt) {
-      booking.cancelledAt = new Date();
-      booking.cancellationReason = params.reason;
-    }
-
-    await booking.save({ session: params.session ?? undefined });
+    const updated = await db.booking.update({
+      where: { id: booking.id },
+      data: {
+        bookingStatus: params.toStatus,
+        paymentStatus: params.paymentStatus ?? booking.paymentStatus,
+        confirmedAt:
+          params.toStatus === BookingStatus.CONFIRMED && !booking.confirmedAt
+            ? new Date()
+            : booking.confirmedAt,
+        cancelledAt:
+          params.toStatus === BookingStatus.CANCELLED && !booking.cancelledAt
+            ? new Date()
+            : booking.cancelledAt,
+        cancellationReason:
+          params.toStatus === BookingStatus.CANCELLED && params.reason
+            ? params.reason
+            : booking.cancellationReason,
+      },
+    });
 
     if (prevStatus !== params.toStatus) {
       await this.recordStatusHistory({
-        bookingId: booking._id,
+        bookingId: booking.id,
         fromStatus: prevStatus,
         toStatus: params.toStatus,
         changedBy: params.changedBy,
         actorType: params.actorType,
         reason: params.reason,
-        session: params.session,
+        tx: db,
       });
     }
 
-    return booking;
+    return updated;
   }
 
   async listCustomerBookings(customerId: string, query: Record<string, unknown>) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = { customerId };
-    if (query.status) filter.bookingStatus = query.status;
+    const where: Prisma.BookingWhereInput = { customerId };
+    if (query.status) where.bookingStatus = query.status as BookingStatus;
 
-    const [items, total] = await Promise.all([
-      BookingModel.find(filter)
-        .populate('vendorId', 'businessName slug logoUrl')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      BookingModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.booking.findMany({
+        where,
+        include: {
+          vendor: { select: { id: true, businessName: true, slug: true, logoUrl: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.booking.count({ where }),
     ]);
 
+    const items = rows.map(({ vendor, ...b }) => ({ ...b, vendorId: vendor }));
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
 
   async listVendorBookings(vendorId: string, query: Record<string, unknown>) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = { vendorId };
-    if (query.status) filter.bookingStatus = query.status;
+    const where: Prisma.BookingWhereInput = { vendorId };
+    if (query.status) where.bookingStatus = query.status as BookingStatus;
     if (query.search) {
-      const rx = new RegExp(String(query.search), 'i');
-      filter.$or = [
-        { bookingReference: rx },
-        { 'leadContact.name': rx },
-        { 'leadContact.email': rx },
-      ];
+      const s = String(query.search);
+      where.OR = [{ bookingReference: { contains: s, mode: 'insensitive' } }];
     }
 
-    const [items, total] = await Promise.all([
-      BookingModel.find(filter)
-        .populate('customerId', 'name email phone')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      BookingModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.booking.findMany({
+        where,
+        include: {
+          customer: { select: { id: true, name: true, email: true, phone: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.booking.count({ where }),
     ]);
 
+    const items = rows.map(({ customer, ...b }) => ({ ...b, customerId: customer }));
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
 
   async listAdminBookings(query: Record<string, unknown>) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
-    if (query.status) filter.bookingStatus = query.status;
-    if (query.vendorId) filter.vendorId = query.vendorId;
+    const where: Prisma.BookingWhereInput = {};
+    if (query.status) where.bookingStatus = query.status as BookingStatus;
+    if (query.vendorId) where.vendorId = String(query.vendorId);
     if (query.search) {
-      const rx = new RegExp(String(query.search), 'i');
-      filter.$or = [
-        { bookingReference: rx },
-        { 'leadContact.name': rx },
-        { 'leadContact.email': rx },
-      ];
+      const s = String(query.search);
+      where.OR = [{ bookingReference: { contains: s, mode: 'insensitive' } }];
     }
 
-    const [items, total] = await Promise.all([
-      BookingModel.find(filter)
-        .populate('vendorId', 'businessName slug isInternal')
-        .populate('customerId', 'name email phone')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      BookingModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.booking.findMany({
+        where,
+        include: {
+          vendor: { select: { id: true, businessName: true, slug: true, isInternal: true } },
+          customer: { select: { id: true, name: true, email: true, phone: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.booking.count({ where }),
     ]);
 
+    const items = rows.map(({ vendor, customer, ...b }) => ({
+      ...b,
+      vendorId: vendor,
+      customerId: customer,
+    }));
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
 
   async getBookingDetails(bookingId: string) {
-    const booking = await BookingModel.findById(bookingId)
-      .populate('vendorId', 'businessName slug email phone isInternal logoUrl')
-      .populate('customerId', 'name email phone')
-      .lean();
-    if (!booking) throw new NotFoundError('Booking not found');
+    const row = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        vendor: {
+          select: {
+            id: true,
+            businessName: true,
+            slug: true,
+            email: true,
+            phone: true,
+            isInternal: true,
+            logoUrl: true,
+          },
+        },
+        customer: { select: { id: true, name: true, email: true, phone: true } },
+      },
+    });
+    if (!row) throw new NotFoundError('Booking not found');
 
-    const history = await BookingStatusHistoryModel.find({ bookingId: booking._id })
-      .sort({ createdAt: 1 })
-      .lean();
+    const history = await prisma.bookingStatusHistory.findMany({
+      where: { bookingId: row.id },
+      orderBy: { createdAt: 'asc' },
+    });
 
-    return { booking, history };
+    const { vendor, customer, ...rest } = row;
+    return {
+      booking: { ...rest, vendorId: vendor, customerId: customer },
+      history,
+    };
   }
 
   async getConfirmationDocument(bookingId: string) {
-    const booking = await BookingModel.findById(bookingId)
-      .populate('vendorId', 'businessName email phone businessAddress city state country gstNumber')
-      .lean();
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        vendor: {
+          select: {
+            id: true,
+            businessName: true,
+            email: true,
+            phone: true,
+            businessAddress: true,
+            city: true,
+            state: true,
+            country: true,
+            gstNumber: true,
+          },
+        },
+      },
+    });
     if (!booking) throw new NotFoundError('Booking not found');
     if (
       booking.bookingStatus !== BookingStatus.CONFIRMED &&
@@ -449,7 +488,7 @@ export class BookingService {
       leadContact: booking.leadContact,
       travelers: booking.travelers,
       tour: booking.tourSnapshot,
-      vendor: booking.vendorId,
+      vendor: booking.vendor,
       selectedAddOns: booking.selectedAddOns,
       pricing: booking.priceSnapshot,
       taxes: booking.taxSnapshot,
@@ -466,50 +505,43 @@ export class BookingService {
     actorType: 'CUSTOMER' | 'VENDOR' | 'ADMIN';
     reason: string;
   }) {
-    const booking = await BookingModel.findById(params.bookingId);
+    const booking = await prisma.booking.findUnique({ where: { id: params.bookingId } });
     if (!booking) throw new NotFoundError('Booking not found');
 
-    if (
-      params.actorType === 'CUSTOMER' &&
-      booking.customerId.toString() !== params.actorId
-    ) {
+    if (params.actorType === 'CUSTOMER' && booking.customerId !== params.actorId) {
       throw new ForbiddenError('Cannot cancel another customer booking');
     }
 
-    const updated = await withOptionalTransaction(async (session) => {
+    const updated = await withTransaction(async (tx) => {
       if (
         booking.bookingStatus === BookingStatus.PENDING ||
         booking.bookingStatus === BookingStatus.PAYMENT_PENDING
       ) {
-        await availabilityService.releaseHoldAtomic(
-          booking._id,
-          HoldStatus.RELEASED,
-          session
-        );
+        await availabilityService.releaseHoldAtomic(booking.id, HoldStatus.RELEASED, tx);
         return this.transitionStatus({
-          bookingId: booking._id,
+          bookingId: booking.id,
           toStatus: BookingStatus.CANCELLED,
-          actorType: params.actorType,
+          actorType: params.actorType as BookingActorType,
           changedBy: params.actorId,
           reason: params.reason,
-          session,
+          tx,
         });
       }
 
       if (booking.bookingStatus === BookingStatus.CONFIRMED) {
         await availabilityService.releaseConfirmedSeats(
-          booking._id,
+          booking.id,
           booking.departureId,
           booking.totalSeats,
-          session
+          tx
         );
         return this.transitionStatus({
-          bookingId: booking._id,
+          bookingId: booking.id,
           toStatus: BookingStatus.CANCELLED,
-          actorType: params.actorType,
+          actorType: params.actorType as BookingActorType,
           changedBy: params.actorId,
           reason: params.reason,
-          session,
+          tx,
         });
       }
 
@@ -518,25 +550,26 @@ export class BookingService {
       );
     });
 
+    const lead = booking.leadContact as { email: string };
+    const tourSnap = booking.tourSnapshot as { title: string };
     await notificationService.notifyUser({
-      userId: booking.customerId.toString(),
-      email: booking.leadContact.email,
+      userId: booking.customerId,
+      email: lead.email,
       type: NotificationType.BOOKING_CANCELLED,
       title: `Booking ${booking.bookingReference} Cancelled`,
-      message: `Your booking for ${booking.tourSnapshot.title} has been cancelled. Reason: ${params.reason}`,
-      link: `/bookings/${booking._id.toString()}`,
+      message: `Your booking for ${tourSnap.title} has been cancelled. Reason: ${params.reason}`,
+      link: `/bookings/${booking.id}`,
     });
 
     return updated;
   }
 
-  async incrementCouponOnConfirmation(couponId?: Types.ObjectId, session?: ClientSession | null) {
+  async incrementCouponOnConfirmation(couponId: string | undefined, tx: DbClient) {
     if (!couponId) return;
-    await CouponModel.updateOne(
-      { _id: couponId },
-      { $inc: { usedCount: 1 } },
-      { session: session ?? undefined }
-    );
+    await tx.coupon.update({
+      where: { id: couponId },
+      data: { usedCount: { increment: 1 } },
+    });
   }
 }
 

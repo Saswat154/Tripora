@@ -1,64 +1,52 @@
-import mongoose, { ClientSession } from 'mongoose';
-import { env } from './env';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { logger } from '../utils/logger';
 
-let transactionsSupported = false;
+let prismaInstance: PrismaClient | null = null;
 
-export async function connectDatabase(uri?: string): Promise<void> {
-  const targetUri = uri ?? env.MONGODB_URI;
-  await mongoose.connect(targetUri);
-  transactionsSupported = await detectTransactionSupport();
-  logger.info('Connected to MongoDB', {
-    db: mongoose.connection.name,
-    transactionsSupported,
-  });
+export function getPrisma(): PrismaClient {
+  if (!prismaInstance) {
+    prismaInstance = new PrismaClient({
+      datasourceUrl: process.env.DATABASE_URL,
+    });
+  }
+  return prismaInstance;
+}
+
+export const prisma = new Proxy({} as PrismaClient, {
+  get(_target, prop) {
+    const client = getPrisma();
+    const val = client[prop as keyof PrismaClient];
+    return typeof val === 'function' ? val.bind(client) : val;
+  },
+});
+
+export type DbClient = PrismaClient | Prisma.TransactionClient;
+
+export async function connectDatabase(url?: string): Promise<void> {
+  if (url) {
+    process.env.DATABASE_URL = url;
+    if (prismaInstance) {
+      await prismaInstance.$disconnect();
+      prismaInstance = null;
+    }
+  }
+  const client = getPrisma();
+  await client.$connect();
+  logger.info('Connected to PostgreSQL via Prisma');
 }
 
 export async function disconnectDatabase(): Promise<void> {
-  await mongoose.disconnect();
-  transactionsSupported = false;
-}
-
-export function isTransactionsSupported(): boolean {
-  return transactionsSupported;
-}
-
-async function detectTransactionSupport(): Promise<boolean> {
-  try {
-    const db = mongoose.connection.db;
-    if (!db) return false;
-    const hello = await db.admin().command({ hello: 1 });
-    return Boolean(hello.setName || hello.msg === 'isdbgrid');
-  } catch {
-    return false;
+  if (prismaInstance) {
+    await prismaInstance.$disconnect();
+    prismaInstance = null;
   }
 }
 
-export function setTransactionsSupportedForTest(supported: boolean): void {
-  transactionsSupported = supported;
-}
-
-/**
- * Executes an operation inside a MongoDB ACID transaction when supported by the
- * connected replica set / sharded cluster. When running on a standalone server,
- * executes without a session and relies on atomic conditional updates + caller
- * compensation handlers so no partial state is committed silently.
- */
-export async function withOptionalTransaction<T>(
-  operation: (session: ClientSession | null) => Promise<T>
+export async function withTransaction<T>(
+  operation: (tx: Prisma.TransactionClient) => Promise<T>
 ): Promise<T> {
-  if (!transactionsSupported) {
-    return operation(null);
-  }
-
-  const session = await mongoose.startSession();
-  try {
-    let result!: T;
-    await session.withTransaction(async () => {
-      result = await operation(session);
-    });
-    return result;
-  } finally {
-    await session.endSession();
-  }
+  return getPrisma().$transaction(async (tx) => operation(tx), {
+    maxWait: 10000,
+    timeout: 20000,
+  });
 }

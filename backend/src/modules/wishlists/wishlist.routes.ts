@@ -1,24 +1,7 @@
-import mongoose, { Document, Schema, Types } from 'mongoose';
 import { Request, Response, Router } from 'express';
+import { prisma } from '../../config/database';
 import { authenticate } from '../../middleware/auth.middleware';
 import { asyncHandler } from '../../utils/asyncHandler';
-
-export interface IWishlist extends Document {
-  customerId: Types.ObjectId;
-  tourId: Types.ObjectId;
-  createdAt: Date;
-}
-
-const wishlistSchema = new Schema<IWishlist>(
-  {
-    customerId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-    tourId: { type: Schema.Types.ObjectId, ref: 'Tour', required: true },
-  },
-  { timestamps: true }
-);
-wishlistSchema.index({ customerId: 1, tourId: 1 }, { unique: true });
-
-export const WishlistModel = mongoose.model<IWishlist>('Wishlist', wishlistSchema);
 
 const router = Router();
 router.use(authenticate);
@@ -26,15 +9,38 @@ router.use(authenticate);
 router.get(
   '/',
   asyncHandler(async (req: Request, res: Response) => {
-    const items = await WishlistModel.find({ customerId: req.user!.id })
-      .populate({
-        path: 'tourId',
-        select:
-          'title slug shortDescription durationDays durationNights startingPricePaise coverImageUrl ratingAverage ratingCount tourType status',
-        populate: { path: 'destinationId', select: 'name slug' },
-      })
-      .sort({ createdAt: -1 })
-      .lean();
+    const rows = await prisma.wishlist.findMany({
+      where: { customerId: req.user!.id },
+      include: {
+        tour: {
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            shortDescription: true,
+            durationDays: true,
+            durationNights: true,
+            startingPricePaise: true,
+            coverImageUrl: true,
+            ratingAverage: true,
+            ratingCount: true,
+            tourType: true,
+            status: true,
+            destination: { select: { id: true, name: true, slug: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const items = rows.map(({ tour, ...w }) => {
+      const { destination, ...t } = tour;
+      return {
+        ...w,
+        tourId: { ...t, destinationId: destination },
+      };
+    });
+
     res.json({ success: true, data: items });
   })
 );
@@ -42,18 +48,22 @@ router.get(
 router.post(
   '/:tourId/toggle',
   asyncHandler(async (req: Request, res: Response) => {
-    const existing = await WishlistModel.findOne({
-      customerId: req.user!.id,
-      tourId: req.params.tourId,
+    const tourId = String(req.params.tourId);
+    const existing = await prisma.wishlist.findUnique({
+      where: {
+        customerId_tourId: { customerId: req.user!.id, tourId },
+      },
     });
     if (existing) {
-      await WishlistModel.deleteOne({ _id: existing._id });
+      await prisma.wishlist.delete({ where: { id: existing.id } });
       res.json({ success: true, data: { wishlisted: false } });
       return;
     }
-    await WishlistModel.create({
-      customerId: req.user!.id,
-      tourId: req.params.tourId,
+    await prisma.wishlist.create({
+      data: {
+        customerId: req.user!.id,
+        tourId,
+      },
     });
     res.status(201).json({ success: true, data: { wishlisted: true } });
   })

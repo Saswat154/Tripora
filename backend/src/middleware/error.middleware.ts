@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
-import mongoose from 'mongoose';
+import { Prisma } from '@prisma/client';
 import { AppError } from '../utils/errors';
 import { logger } from '../utils/logger';
 import { env } from '../config/env';
@@ -32,37 +32,46 @@ export function errorHandler(
     return;
   }
 
-  if (err instanceof mongoose.Error.ValidationError) {
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    if (err.code === 'P2002') {
+      res.status(409).json({
+        success: false,
+        error: {
+          code: 'DUPLICATE_KEY',
+          message: 'A record with these unique details already exists',
+          details: err.meta,
+        },
+      });
+      return;
+    }
+    if (err.code === 'P2025') {
+      res.status(404).json({
+        success: false,
+        error: {
+          code: 'NOT_FOUND',
+          message: 'Requested record was not found',
+        },
+      });
+      return;
+    }
+    if (err.code === 'P2003') {
+      res.status(400).json({
+        success: false,
+        error: {
+          code: 'FOREIGN_KEY_VIOLATION',
+          message: 'Referenced record does not exist',
+        },
+      });
+      return;
+    }
+  }
+
+  if (err instanceof Prisma.PrismaClientValidationError) {
     res.status(400).json({
       success: false,
       error: {
-        code: 'MONGOOSE_VALIDATION_ERROR',
-        message: 'Database schema validation failed',
-        details: err.errors,
-      },
-    });
-    return;
-  }
-
-  if (err instanceof mongoose.Error.CastError) {
-    res.status(400).json({
-      success: false,
-      error: {
-        code: 'INVALID_ID',
-        message: `Invalid identifier for field "${err.path}"`,
-      },
-    });
-    return;
-  }
-
-  const mongoErr = err as { code?: number; keyValue?: Record<string, unknown> };
-  if (mongoErr.code === 11000) {
-    res.status(409).json({
-      success: false,
-      error: {
-        code: 'DUPLICATE_KEY',
-        message: 'A record with these unique details already exists',
-        details: mongoErr.keyValue,
+        code: 'DATABASE_VALIDATION_ERROR',
+        message: 'Invalid database query or payload',
       },
     });
     return;

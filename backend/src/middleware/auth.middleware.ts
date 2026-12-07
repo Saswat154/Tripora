@@ -1,7 +1,7 @@
 import { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
-import { UserModel, UserStatus } from '../modules/users/user.model';
+import { prisma } from '../config/database';
 import { Permission, UserRole } from '../modules/roles/role.types';
 import { ForbiddenError, UnauthorizedError } from '../utils/errors';
 
@@ -57,25 +57,34 @@ export async function authenticate(
       throw new UnauthorizedError('Access token is invalid or expired', 'TOKEN_INVALID');
     }
 
-    const user = await UserModel.findById(decoded.sub)
-      .select('email name role permissions vendorId status')
-      .lean();
+    const user = await prisma.user.findUnique({
+      where: { id: decoded.sub },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        permissions: true,
+        vendorId: true,
+        status: true,
+      },
+    });
 
     if (!user) {
       throw new UnauthorizedError('User account no longer exists');
     }
 
-    if (user.status !== UserStatus.ACTIVE) {
+    if (user.status !== 'ACTIVE') {
       throw new ForbiddenError(`Account is ${user.status.toLowerCase()}`, 'ACCOUNT_INACTIVE');
     }
 
     req.user = {
-      id: user._id.toString(),
+      id: user.id,
       email: user.email,
       name: user.name,
-      role: user.role,
-      permissions: user.permissions ?? [],
-      vendorId: user.vendorId ? user.vendorId.toString() : undefined,
+      role: user.role as UserRole,
+      permissions: (user.permissions ?? []) as Permission[],
+      vendorId: user.vendorId ?? undefined,
     };
 
     next();
@@ -96,17 +105,26 @@ export async function optionalAuthenticate(
   }
   try {
     const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as JwtAccessPayload;
-    const user = await UserModel.findById(decoded.sub)
-      .select('email name role permissions vendorId status')
-      .lean();
-    if (user && user.status === UserStatus.ACTIVE) {
+    const user = await prisma.user.findUnique({
+      where: { id: decoded.sub },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        permissions: true,
+        vendorId: true,
+        status: true,
+      },
+    });
+    if (user && user.status === 'ACTIVE') {
       req.user = {
-        id: user._id.toString(),
+        id: user.id,
         email: user.email,
         name: user.name,
-        role: user.role,
-        permissions: user.permissions ?? [],
-        vendorId: user.vendorId ? user.vendorId.toString() : undefined,
+        role: user.role as UserRole,
+        permissions: (user.permissions ?? []) as Permission[],
+        vendorId: user.vendorId ?? undefined,
       };
     }
   } catch {

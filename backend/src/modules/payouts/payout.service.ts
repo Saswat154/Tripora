@@ -1,15 +1,18 @@
 import { z } from 'zod';
-import { PayoutModel, PayoutStatus } from './payout.model';
+import {
+  BalanceBucket,
+  LedgerEntryType,
+  NotificationType,
+  PayoutStatus,
+  Prisma,
+} from '@prisma/client';
+import { prisma, withTransaction } from '../../config/database';
 import { commissionService } from '../commissions/commission.service';
-import { BalanceBucket, CommissionLedgerModel, LedgerEntryType } from '../commissions/commission.model';
 import { settingsService } from '../settings/settings.service';
-import { withOptionalTransaction } from '../../config/database';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors';
 import { generateReferenceCode } from '../../utils/crypto';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
 import { notificationService } from '../notifications/notification.service';
-import { NotificationType } from '../notifications/notification.model';
-import { VendorModel } from '../vendors/vendor.model';
 
 export const requestPayoutSchema = z.object({
   amountPaise: z.number().int().min(100),
@@ -48,31 +51,50 @@ export class PayoutService {
       );
     }
 
-    return PayoutModel.create({
-      payoutReference: generateReferenceCode('PAY'),
-      vendorId,
-      amountPaise: payload.amountPaise,
-      status: PayoutStatus.REQUESTED,
-      requestedBy: userId,
-      notes: payload.notes,
+    return prisma.payout.create({
+      data: {
+        payoutReference: generateReferenceCode('PAY'),
+        vendorId,
+        amountPaise: payload.amountPaise,
+        status: PayoutStatus.REQUESTED,
+        requestedBy: userId,
+        notes: payload.notes,
+      },
     });
   }
 
   async listPayouts(filterScope: { vendorId?: string }, query: Record<string, unknown>) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
-    if (filterScope.vendorId) filter.vendorId = filterScope.vendorId;
-    if (query.status) filter.status = query.status;
+    const where: Prisma.PayoutWhereInput = {};
+    if (filterScope.vendorId) where.vendorId = filterScope.vendorId;
+    if (query.status) where.status = query.status as PayoutStatus;
 
-    const [items, total] = await Promise.all([
-      PayoutModel.find(filter)
-        .populate('vendorId', 'businessName slug email isInternal payoutDetails')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      PayoutModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.payout.findMany({
+        where,
+        include: {
+          vendor: {
+            select: {
+              id: true,
+              businessName: true,
+              slug: true,
+              email: true,
+              isInternal: true,
+              payoutDetails: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.payout.count({ where }),
     ]);
+
+    const items = rows.map(({ vendor, ...rest }) => ({
+      ...rest,
+      vendorId: vendor ?? rest.vendorId,
+    }));
 
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
@@ -82,7 +104,7 @@ export class PayoutService {
     adminUserId: string,
     payload: z.infer<typeof adminUpdatePayoutSchema>
   ) {
-    const payout = await PayoutModel.findById(payoutId);
+    const payout = await prisma.payout.findUnique({ where: { id: payoutId } });
     if (!payout) throw new NotFoundError('Payout record not found');
 
     if (
@@ -99,55 +121,58 @@ export class PayoutService {
       );
     }
 
-    await withOptionalTransaction(async (session) => {
-      payout.status = payload.status;
-      payout.processedBy = adminUserId as unknown as typeof payout.processedBy;
-      if (payload.providerPayoutId) payout.providerPayoutId = payload.providerPayoutId;
-      if (payload.failureReason) payout.failureReason = payload.failureReason;
-      if (payload.notes) payout.notes = payload.notes;
+    const updatedPayout = await withTransaction(async (tx) => {
+      const updated = await tx.payout.update({
+        where: { id: payoutId },
+        data: {
+          status: payload.status,
+          processedBy: adminUserId,
+          providerPayoutId: payload.providerPayoutId ?? payout.providerPayoutId,
+          failureReason: payload.failureReason ?? payout.failureReason,
+          notes: payload.notes ?? payout.notes,
+          completedAt: payload.status === PayoutStatus.COMPLETED ? new Date() : undefined,
+        },
+      });
 
       if (payload.status === PayoutStatus.COMPLETED) {
-        payout.completedAt = new Date();
-        const existingLedger = await CommissionLedgerModel.findOne({
-          payoutId: payout._id,
-          entryType: LedgerEntryType.PAYOUT_DEBIT,
-        }).session(session ?? null);
-
+        const existingLedger = await tx.commissionLedger.findFirst({
+          where: {
+            payoutId: updated.id,
+            entryType: LedgerEntryType.PAYOUT_DEBIT,
+          },
+        });
         if (!existingLedger) {
-          await CommissionLedgerModel.create(
-            [
-              {
-                vendorId: payout.vendorId,
-                payoutId: payout._id,
-                entryType: LedgerEntryType.PAYOUT_DEBIT,
-                balanceBucket: BalanceBucket.PAYABLE,
-                amountPaise: -payout.amountPaise,
-                description: `Completed payout ${payout.payoutReference} (Provider ref: ${payload.providerPayoutId})`,
-              },
-            ],
-            { session: session ?? undefined }
-          );
+          await tx.commissionLedger.create({
+            data: {
+              vendorId: updated.vendorId,
+              payoutId: updated.id,
+              entryType: LedgerEntryType.PAYOUT_DEBIT,
+              balanceBucket: BalanceBucket.PAYABLE,
+              amountPaise: -updated.amountPaise,
+              description: `Completed payout ${updated.payoutReference} (Provider ref: ${payload.providerPayoutId})`,
+            },
+          });
         }
       }
 
-      await payout.save({ session: session ?? undefined });
+      return updated;
     });
 
     if (payload.status === PayoutStatus.COMPLETED) {
-      const vendor = await VendorModel.findById(payout.vendorId);
+      const vendor = await prisma.vendor.findUnique({ where: { id: updatedPayout.vendorId } });
       if (vendor) {
         await notificationService.notifyUser({
-          userId: vendor.ownerUserId.toString(),
+          userId: vendor.ownerUserId,
           email: vendor.email,
           type: NotificationType.PAYOUT_COMPLETED,
-          title: `Payout ${payout.payoutReference} Completed`,
-          message: `₹${(payout.amountPaise / 100).toFixed(2)} has been settled to your bank account (Ref: ${payload.providerPayoutId}).`,
+          title: `Payout ${updatedPayout.payoutReference} Completed`,
+          message: `₹${(updatedPayout.amountPaise / 100).toFixed(2)} has been settled to your bank account (Ref: ${payload.providerPayoutId}).`,
           link: '/vendor/payouts',
         });
       }
     }
 
-    return payout;
+    return updatedPayout;
   }
 }
 

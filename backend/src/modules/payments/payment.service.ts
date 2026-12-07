@@ -1,21 +1,20 @@
 import crypto from 'crypto';
-import { env } from '../../config/env';
-import { getRazorpayClient, isRazorpayConfigured } from '../../config/razorpay';
-import { withOptionalTransaction } from '../../config/database';
-import { PaymentModel, PaymentRecordStatus } from './payment.model';
 import {
-  BookingModel,
+  BookingActorType,
   BookingPaymentStatus,
   BookingStatus,
-} from '../bookings/booking.model';
-import { HoldStatus, InventoryHoldModel } from '../availability/inventoryHold.model';
+  HoldStatus,
+  NotificationType,
+  PaymentRecordStatus,
+  Prisma,
+} from '@prisma/client';
+import { env } from '../../config/env';
+import { getRazorpayClient, isRazorpayConfigured } from '../../config/razorpay';
+import { prisma, withTransaction } from '../../config/database';
 import { availabilityService } from '../availability/availability.service';
 import { bookingService } from '../bookings/booking.service';
 import { commissionService } from '../commissions/commission.service';
-import { TourModel } from '../tours/tour.model';
-import { VendorModel } from '../vendors/vendor.model';
 import { notificationService } from '../notifications/notification.service';
-import { NotificationType } from '../notifications/notification.model';
 import {
   BadRequestError,
   ConflictError,
@@ -28,9 +27,9 @@ import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
 
 export class PaymentService {
   async createRazorpayOrder(bookingId: string, customerId: string) {
-    const booking = await BookingModel.findById(bookingId);
+    const booking = await prisma.booking.findUnique({ where: { id: bookingId } });
     if (!booking) throw new NotFoundError('Booking not found');
-    if (booking.customerId.toString() !== customerId) {
+    if (booking.customerId !== customerId) {
       throw new ForbiddenError('Cannot initiate payment for another user booking');
     }
 
@@ -45,7 +44,7 @@ export class PaymentService {
       throw new ConflictError(`Cannot pay for a booking in ${booking.bookingStatus} status`);
     }
 
-    const hold = await InventoryHoldModel.findOne({ bookingId: booking._id });
+    const hold = await prisma.inventoryHold.findUnique({ where: { bookingId: booking.id } });
     if (!hold || hold.status !== HoldStatus.ACTIVE || hold.expiresAt <= new Date()) {
       throw new ConflictError(
         'Your inventory reservation hold has expired. Please create a new booking.',
@@ -53,14 +52,15 @@ export class PaymentService {
       );
     }
 
-    // Reuse existing CREATED payment order if already generated for this booking
-    const existingPayment = await PaymentModel.findOne({
-      bookingId: booking._id,
-      status: PaymentRecordStatus.CREATED,
+    const existingPayment = await prisma.payment.findFirst({
+      where: {
+        bookingId: booking.id,
+        status: PaymentRecordStatus.CREATED,
+      },
     });
     if (existingPayment) {
       return {
-        paymentId: existingPayment._id,
+        paymentId: existingPayment.id,
         razorpayOrderId: existingPayment.razorpayOrderId,
         amountPaise: existingPayment.amountPaise,
         currency: existingPayment.currency,
@@ -78,7 +78,7 @@ export class PaymentService {
         currency: booking.currency || 'INR',
         receipt: booking.bookingReference,
         notes: {
-          bookingId: booking._id.toString(),
+          bookingId: booking.id,
           bookingReference: booking.bookingReference,
         },
       });
@@ -87,28 +87,30 @@ export class PaymentService {
       razorpayOrderId = `order_test_${generateOpaqueToken(8)}`;
     }
 
-    const payment = await PaymentModel.create({
-      bookingId: booking._id,
-      customerId: booking.customerId,
-      vendorId: booking.vendorId,
-      razorpayOrderId,
-      amountPaise: booking.totalAmountPaise,
-      currency: booking.currency || 'INR',
-      status: PaymentRecordStatus.CREATED,
+    const payment = await prisma.payment.create({
+      data: {
+        bookingId: booking.id,
+        customerId: booking.customerId,
+        vendorId: booking.vendorId,
+        razorpayOrderId,
+        amountPaise: booking.totalAmountPaise,
+        currency: booking.currency || 'INR',
+        status: PaymentRecordStatus.CREATED,
+      },
     });
 
     if (booking.bookingStatus === BookingStatus.PENDING) {
       await bookingService.transitionStatus({
-        bookingId: booking._id,
+        bookingId: booking.id,
         toStatus: BookingStatus.PAYMENT_PENDING,
-        actorType: 'CUSTOMER',
+        actorType: BookingActorType.CUSTOMER,
         changedBy: customerId,
         reason: `Razorpay order ${razorpayOrderId} initiated`,
       });
     }
 
     return {
-      paymentId: payment._id,
+      paymentId: payment.id,
       razorpayOrderId,
       amountPaise: payment.amountPaise,
       currency: payment.currency,
@@ -135,12 +137,14 @@ export class PaymentService {
       razorpaySignature: string;
     }
   ) {
-    const payment = await PaymentModel.findOne({
-      bookingId: payload.bookingId,
-      razorpayOrderId: payload.razorpayOrderId,
+    const payment = await prisma.payment.findFirst({
+      where: {
+        bookingId: payload.bookingId,
+        razorpayOrderId: payload.razorpayOrderId,
+      },
     });
     if (!payment) throw new NotFoundError('Payment order not found');
-    if (payment.customerId.toString() !== customerId) {
+    if (payment.customerId !== customerId) {
       throw new ForbiddenError('Access denied');
     }
 
@@ -157,7 +161,7 @@ export class PaymentService {
       razorpayOrderId: payload.razorpayOrderId,
       razorpayPaymentId: payload.razorpayPaymentId,
       razorpaySignature: payload.razorpaySignature,
-      actorType: 'CUSTOMER',
+      actorType: BookingActorType.CUSTOMER,
       changedBy: customerId,
     });
   }
@@ -171,104 +175,115 @@ export class PaymentService {
     actorType: 'CUSTOMER' | 'PAYMENT_WEBHOOK';
     changedBy?: string;
   }) {
-    const payment = await PaymentModel.findOne({ razorpayOrderId: params.razorpayOrderId });
+    const payment = await prisma.payment.findUnique({
+      where: { razorpayOrderId: params.razorpayOrderId },
+    });
     if (!payment) throw new NotFoundError('Payment order not found');
 
     if (params.eventId && payment.webhookEventIds.includes(params.eventId)) {
-      const existingBooking = await BookingModel.findById(payment.bookingId);
+      const existingBooking = await prisma.booking.findUnique({
+        where: { id: payment.bookingId },
+      });
       return { payment, booking: existingBooking, deduplicated: true };
     }
 
     if (payment.status === PaymentRecordStatus.CAPTURED) {
       if (params.eventId) {
-        await PaymentModel.updateOne(
-          { _id: payment._id },
-          { $addToSet: { webhookEventIds: params.eventId } }
-        );
+        await prisma.payment.update({
+          where: { id: payment.id },
+          data: {
+            webhookEventIds: Array.from(new Set([...payment.webhookEventIds, params.eventId])),
+          },
+        });
       }
-      const existingBooking = await BookingModel.findById(payment.bookingId);
+      const existingBooking = await prisma.booking.findUnique({
+        where: { id: payment.bookingId },
+      });
       return { payment, booking: existingBooking, deduplicated: true };
     }
 
-    const result = await withOptionalTransaction(async (session) => {
-      const lockedPayment = await PaymentModel.findOne({ _id: payment._id }).session(
-        session ?? null
-      );
+    const result = await withTransaction(async (tx) => {
+      // Lock payment row for update to guarantee serial idempotency across concurrent webhooks
+      await tx.$executeRaw`SELECT id FROM "payments" WHERE "id" = ${payment.id} FOR UPDATE`;
+      const lockedPayment = await tx.payment.findUnique({ where: { id: payment.id } });
       if (!lockedPayment) throw new NotFoundError('Payment not found');
 
       if (lockedPayment.status === PaymentRecordStatus.CAPTURED) {
-        const b = await BookingModel.findById(lockedPayment.bookingId).session(session ?? null);
+        const b = await tx.booking.findUnique({ where: { id: lockedPayment.bookingId } });
         return { payment: lockedPayment, booking: b, deduplicated: true };
       }
 
-      const booking = await BookingModel.findById(lockedPayment.bookingId).session(
-        session ?? null
-      );
+      const booking = await tx.booking.findUnique({ where: { id: lockedPayment.bookingId } });
       if (!booking) throw new NotFoundError('Booking not found');
 
-      // Confirm inventory hold atomically
-      await availabilityService.confirmHoldAtomic(booking._id, session);
+      await availabilityService.confirmHoldAtomic(booking.id, tx);
 
-      // Update payment record
-      lockedPayment.razorpayPaymentId = params.razorpayPaymentId;
-      if (params.razorpaySignature) lockedPayment.razorpaySignature = params.razorpaySignature;
-      if (params.method) lockedPayment.method = params.method;
-      lockedPayment.status = PaymentRecordStatus.CAPTURED;
-      lockedPayment.capturedAt = new Date();
-      if (params.eventId) {
-        lockedPayment.webhookEventIds.push(params.eventId);
-      }
-      await lockedPayment.save({ session: session ?? undefined });
+      const nextEvents = params.eventId
+        ? Array.from(new Set([...lockedPayment.webhookEventIds, params.eventId]))
+        : lockedPayment.webhookEventIds;
 
-      // Transition booking to CONFIRMED
+      const updatedPayment = await tx.payment.update({
+        where: { id: lockedPayment.id },
+        data: {
+          razorpayPaymentId: params.razorpayPaymentId,
+          razorpaySignature: params.razorpaySignature ?? lockedPayment.razorpaySignature,
+          method: params.method ?? lockedPayment.method,
+          status: PaymentRecordStatus.CAPTURED,
+          capturedAt: new Date(),
+          webhookEventIds: nextEvents,
+        },
+      });
+
       const updatedBooking = await bookingService.transitionStatus({
-        bookingId: booking._id,
+        bookingId: booking.id,
         toStatus: BookingStatus.CONFIRMED,
-        actorType: params.actorType,
+        actorType: params.actorType as BookingActorType,
         changedBy: params.changedBy,
         reason: `Payment captured (${params.razorpayPaymentId})`,
         paymentStatus: BookingPaymentStatus.PAID,
-        session,
+        tx,
       });
 
-      // Record immutable commission ledger entries
+      const commSnap = booking.commissionSnapshot as {
+        commissionableAmountPaise: number;
+        commissionRateBps: number;
+        commissionAmountPaise: number;
+      };
       await commissionService.recordBookingEarnings({
         vendorId: booking.vendorId,
-        bookingId: booking._id,
+        bookingId: booking.id,
         bookingReference: booking.bookingReference,
-        commissionableAmountPaise: booking.commissionSnapshot.commissionableAmountPaise,
-        commissionRateBps: booking.commissionSnapshot.commissionRateBps,
-        commissionAmountPaise: booking.commissionSnapshot.commissionAmountPaise,
-        session,
+        commissionableAmountPaise: commSnap.commissionableAmountPaise,
+        commissionRateBps: commSnap.commissionRateBps,
+        commissionAmountPaise: commSnap.commissionAmountPaise,
+        tx,
       });
 
-      // Increment coupon usage and counters
-      await bookingService.incrementCouponOnConfirmation(
-        booking.discountSnapshot.couponId,
-        session
-      );
-      await TourModel.updateOne(
-        { _id: booking.tourId },
-        { $inc: { totalBookingsCount: 1 } },
-        { session: session ?? undefined }
-      );
-      await VendorModel.updateOne(
-        { _id: booking.vendorId },
-        { $inc: { totalCompletedBookings: 1 } },
-        { session: session ?? undefined }
-      );
+      const discSnap = booking.discountSnapshot as { couponId?: string };
+      await bookingService.incrementCouponOnConfirmation(discSnap.couponId, tx);
 
-      return { payment: lockedPayment, booking: updatedBooking, deduplicated: false };
+      await tx.tour.update({
+        where: { id: booking.tourId },
+        data: { totalBookingsCount: { increment: 1 } },
+      });
+      await tx.vendor.update({
+        where: { id: booking.vendorId },
+        data: { totalCompletedBookings: { increment: 1 } },
+      });
+
+      return { payment: updatedPayment, booking: updatedBooking, deduplicated: false };
     });
 
     if (!result.deduplicated && result.booking) {
+      const lead = result.booking.leadContact as { email: string };
+      const tourSnap = result.booking.tourSnapshot as { title: string };
       await notificationService.notifyUser({
-        userId: result.booking.customerId.toString(),
-        email: result.booking.leadContact.email,
+        userId: result.booking.customerId,
+        email: lead.email,
         type: NotificationType.BOOKING_CONFIRMED,
         title: `Booking Confirmed: ${result.booking.bookingReference}`,
-        message: `Your booking for ${result.booking.tourSnapshot.title} (${result.booking.totalSeats} seats) is confirmed!`,
-        link: `/bookings/${result.booking._id.toString()}`,
+        message: `Your booking for ${tourSnap.title} (${result.booking.totalSeats} seats) is confirmed!`,
+        link: `/bookings/${result.booking.id}`,
       });
     }
 
@@ -282,47 +297,55 @@ export class PaymentService {
     actorType: 'CUSTOMER' | 'PAYMENT_WEBHOOK' | 'SYSTEM';
     changedBy?: string;
   }) {
-    const payment = await PaymentModel.findOne({ razorpayOrderId: params.razorpayOrderId });
+    const payment = await prisma.payment.findUnique({
+      where: { razorpayOrderId: params.razorpayOrderId },
+    });
     if (!payment) throw new NotFoundError('Payment order not found');
 
     if (params.eventId && payment.webhookEventIds.includes(params.eventId)) {
       return { payment, deduplicated: true };
     }
     if (payment.status === PaymentRecordStatus.CAPTURED) {
-      // Never downgrade an already captured payment
       return { payment, deduplicated: true };
     }
 
-    await withOptionalTransaction(async (session) => {
-      payment.status = PaymentRecordStatus.FAILED;
-      payment.failureReason = params.reason ?? 'Payment failed or cancelled';
-      if (params.eventId) payment.webhookEventIds.push(params.eventId);
-      await payment.save({ session: session ?? undefined });
+    const updatedPayment = await withTransaction(async (tx) => {
+      const nextEvents = params.eventId
+        ? Array.from(new Set([...payment.webhookEventIds, params.eventId]))
+        : payment.webhookEventIds;
 
-      const booking = await BookingModel.findById(payment.bookingId).session(session ?? null);
+      const failReason = params.reason ?? 'Payment failed or cancelled';
+      const p = await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          status: PaymentRecordStatus.FAILED,
+          failureReason: failReason,
+          webhookEventIds: nextEvents,
+        },
+      });
+
+      const booking = await tx.booking.findUnique({ where: { id: payment.bookingId } });
       if (
         booking &&
         (booking.bookingStatus === BookingStatus.PENDING ||
           booking.bookingStatus === BookingStatus.PAYMENT_PENDING)
       ) {
-        await availabilityService.releaseHoldAtomic(
-          booking._id,
-          HoldStatus.RELEASED,
-          session
-        );
+        await availabilityService.releaseHoldAtomic(booking.id, HoldStatus.RELEASED, tx);
         await bookingService.transitionStatus({
-          bookingId: booking._id,
+          bookingId: booking.id,
           toStatus: BookingStatus.FAILED,
-          actorType: params.actorType,
+          actorType: params.actorType as BookingActorType,
           changedBy: params.changedBy,
-          reason: payment.failureReason,
+          reason: failReason,
           paymentStatus: BookingPaymentStatus.FAILED,
-          session,
+          tx,
         });
       }
+
+      return p;
     });
 
-    return { payment, deduplicated: false };
+    return { payment: updatedPayment, deduplicated: false };
   }
 
   async handleWebhook(rawBody: Buffer, signatureHeader: string, eventIdHeader?: string) {
@@ -362,8 +385,7 @@ export class PaymentService {
     const eventType = payload.event;
     const paymentEntity = payload.payload?.payment?.entity;
     const eventId =
-      eventIdHeader ||
-      crypto.createHash('sha256').update(rawBody).digest('hex');
+      eventIdHeader || crypto.createHash('sha256').update(rawBody).digest('hex');
 
     if (!paymentEntity?.order_id) {
       return { ignored: true, eventType };
@@ -393,23 +415,32 @@ export class PaymentService {
     return { ignored: true, eventType };
   }
 
-  async listPayments(filterScope: { vendorId?: string; customerId?: string }, query: Record<string, unknown>) {
+  async listPayments(
+    filterScope: { vendorId?: string; customerId?: string },
+    query: Record<string, unknown>
+  ) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
-    if (filterScope.vendorId) filter.vendorId = filterScope.vendorId;
-    if (filterScope.customerId) filter.customerId = filterScope.customerId;
-    if (query.status) filter.status = query.status;
+    const where: Prisma.PaymentWhereInput = {};
+    if (filterScope.vendorId) where.vendorId = filterScope.vendorId;
+    if (filterScope.customerId) where.customerId = filterScope.customerId;
+    if (query.status) where.status = query.status as PaymentRecordStatus;
 
-    const [items, total] = await Promise.all([
-      PaymentModel.find(filter)
-        .populate('bookingId', 'bookingReference tourSnapshot bookingStatus')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      PaymentModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.payment.findMany({
+        where,
+        include: {
+          booking: {
+            select: { id: true, bookingReference: true, tourSnapshot: true, bookingStatus: true },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.payment.count({ where }),
     ]);
 
+    const items = rows.map(({ booking, ...p }) => ({ ...p, bookingId: booking }));
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
 }

@@ -1,6 +1,6 @@
 import { z } from 'zod';
+import { UserStatus } from '@prisma/client';
 import { Permission, UserRole } from '../roles/role.types';
-import { UserStatus } from './user.model';
 
 export const updateProfileSchema = z.object({
   name: z.string().min(2).max(120).optional(),

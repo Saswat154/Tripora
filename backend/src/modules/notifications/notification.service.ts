@@ -1,9 +1,12 @@
+import { Prisma, NotificationType } from '@prisma/client';
 import { isResendConfigured, resendClient } from '../../config/resend';
 import { env } from '../../config/env';
+import { prisma } from '../../config/database';
 import { logger } from '../../utils/logger';
-import { NotificationModel, NotificationType } from './notification.model';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
 import { NotFoundError } from '../../utils/errors';
+
+export { NotificationType };
 
 export class NotificationService {
   async sendEmail(params: { to: string; subject: string; html: string }): Promise<void> {
@@ -38,7 +41,16 @@ export class NotificationService {
     link?: string;
     metadata?: Record<string, unknown>;
   }) {
-    return NotificationModel.create(params);
+    return prisma.notification.create({
+      data: {
+        userId: params.userId,
+        type: params.type,
+        title: params.title,
+        message: params.message,
+        link: params.link,
+        metadata: params.metadata as Prisma.InputJsonValue | undefined,
+      },
+    });
   }
 
   async notifyUser(params: {
@@ -75,33 +87,40 @@ export class NotificationService {
 
   async listForUser(userId: string, query: Record<string, unknown>) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = { userId };
-    if (query.unreadOnly === 'true') filter.isRead = false;
+    const where: Prisma.NotificationWhereInput = { userId };
+    if (query.unreadOnly === 'true') where.isRead = false;
 
     const [items, total, unreadCount] = await Promise.all([
-      NotificationModel.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-      NotificationModel.countDocuments(filter),
-      NotificationModel.countDocuments({ userId, isRead: false }),
+      prisma.notification.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.notification.count({ where }),
+      prisma.notification.count({ where: { userId, isRead: false } }),
     ]);
 
     return { items, unreadCount, meta: buildPaginationMeta(total, page, limit) };
   }
 
   async markAsRead(userId: string, notificationId: string) {
-    const updated = await NotificationModel.findOneAndUpdate(
-      { _id: notificationId, userId },
-      { $set: { isRead: true, readAt: new Date() } },
-      { new: true }
-    );
-    if (!updated) throw new NotFoundError('Notification not found');
-    return updated;
+    const existing = await prisma.notification.findFirst({
+      where: { id: notificationId, userId },
+    });
+    if (!existing) throw new NotFoundError('Notification not found');
+
+    return prisma.notification.update({
+      where: { id: notificationId },
+      data: { isRead: true, readAt: new Date() },
+    });
   }
 
   async markAllAsRead(userId: string) {
-    await NotificationModel.updateMany(
-      { userId, isRead: false },
-      { $set: { isRead: true, readAt: new Date() } }
-    );
+    await prisma.notification.updateMany({
+      where: { userId, isRead: false },
+      data: { isRead: true, readAt: new Date() },
+    });
     return { success: true };
   }
 }

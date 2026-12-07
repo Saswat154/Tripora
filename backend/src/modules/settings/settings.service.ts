@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { env } from '../../config/env';
-import { NewsletterSubscriberModel, PlatformSettingsModel } from './settings.model';
+import { prisma } from '../../config/database';
 
 export const updateSettingsSchema = z.object({
   defaultCommissionBps: z.number().int().min(0).max(5000).optional(),
@@ -18,35 +18,38 @@ export const newsletterSubscribeSchema = z.object({
 
 export class SettingsService {
   async getSettings() {
-    let settings = await PlatformSettingsModel.findOne({ key: 'GLOBAL' });
+    let settings = await prisma.platformSettings.findUnique({ where: { key: 'GLOBAL' } });
     if (!settings) {
-      settings = await PlatformSettingsModel.create({
-        key: 'GLOBAL',
-        defaultCommissionBps: env.DEFAULT_COMMISSION_BPS,
-        internalVendorCommissionBps: env.INTERNAL_VENDOR_COMMISSION_BPS,
-        taxRateBps: 500,
-        holdDurationMinutes: env.HOLD_DURATION_MINUTES,
+      settings = await prisma.platformSettings.upsert({
+        where: { key: 'GLOBAL' },
+        update: {},
+        create: {
+          key: 'GLOBAL',
+          defaultCommissionBps: env.DEFAULT_COMMISSION_BPS,
+          internalVendorCommissionBps: env.INTERNAL_VENDOR_COMMISSION_BPS,
+          taxRateBps: 500,
+          holdDurationMinutes: env.HOLD_DURATION_MINUTES,
+        },
       });
     }
     return settings;
   }
 
   async updateSettings(payload: z.infer<typeof updateSettingsSchema>) {
-    const settings = await PlatformSettingsModel.findOneAndUpdate(
-      { key: 'GLOBAL' },
-      { $set: payload },
-      { new: true, upsert: true, runValidators: true }
-    );
-    return settings;
+    await this.getSettings();
+    return prisma.platformSettings.update({
+      where: { key: 'GLOBAL' },
+      data: payload,
+    });
   }
 
   async subscribeNewsletter(email: string) {
-    const subscriber = await NewsletterSubscriberModel.findOneAndUpdate(
-      { email: email.toLowerCase() },
-      { $set: { email: email.toLowerCase(), isActive: true } },
-      { new: true, upsert: true }
-    );
-    return subscriber;
+    const normalized = email.toLowerCase();
+    return prisma.newsletterSubscriber.upsert({
+      where: { email: normalized },
+      update: { isActive: true },
+      create: { email: normalized, isActive: true },
+    });
   }
 }
 

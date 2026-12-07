@@ -1,3 +1,9 @@
+databases:
+  - name: tripora-db
+    databaseName: tripora
+    user: tripora
+    plan: free
+
 services:
   - type: web
     name: tripora-api
@@ -12,8 +18,10 @@ services:
         value: production
       - key: COOKIE_SECURE
         value: "true"
-      - key: MONGODB_URI
-        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tripora-db
+          property: connectionString
       - key: CORS_ORIGIN
         sync: false
       - key: FRONTEND_URL

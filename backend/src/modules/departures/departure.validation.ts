@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DepartureStatus } from './departure.model';
+import { DepartureStatus } from '@prisma/client';
 
 export const createDepartureSchema = z.object({
   tourId: z.string().min(1),

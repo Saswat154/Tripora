@@ -1,9 +1,14 @@
 import { z } from 'zod';
+import {
+  BookingActorType,
+  BookingPaymentStatus,
+  BookingStatus,
+  NotificationType,
+  PaymentRecordStatus,
+  RefundStatus,
+} from '@prisma/client';
 import { getRazorpayClient, isRazorpayConfigured } from '../../config/razorpay';
-import { withOptionalTransaction } from '../../config/database';
-import { PaymentModel, PaymentRecordStatus } from '../payments/payment.model';
-import { BookingModel, BookingPaymentStatus, BookingStatus } from '../bookings/booking.model';
-import { RefundModel, RefundStatus } from './refund.model';
+import { prisma, withTransaction } from '../../config/database';
 import { commissionService } from '../commissions/commission.service';
 import { availabilityService } from '../availability/availability.service';
 import { bookingService } from '../bookings/booking.service';
@@ -11,7 +16,6 @@ import { BadRequestError, ConflictError, NotFoundError } from '../../utils/error
 import { generateOpaqueToken, generateReferenceCode } from '../../utils/crypto';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination';
 import { notificationService } from '../notifications/notification.service';
-import { NotificationType } from '../notifications/notification.model';
 
 export const initiateRefundSchema = z.object({
   bookingId: z.string().min(1),
@@ -24,13 +28,15 @@ export class RefundService {
     initiatedBy: string,
     payload: { bookingId: string; amountPaise?: number; reason: string }
   ) {
-    const booking = await BookingModel.findById(payload.bookingId);
+    const booking = await prisma.booking.findUnique({ where: { id: payload.bookingId } });
     if (!booking) throw new NotFoundError('Booking not found');
 
-    const payment = await PaymentModel.findOne({
-      bookingId: booking._id,
-      status: {
-        $in: [PaymentRecordStatus.CAPTURED, PaymentRecordStatus.PARTIALLY_REFUNDED],
+    const payment = await prisma.payment.findFirst({
+      where: {
+        bookingId: booking.id,
+        status: {
+          in: [PaymentRecordStatus.CAPTURED, PaymentRecordStatus.PARTIALLY_REFUNDED],
+        },
       },
     });
     if (!payment || !payment.razorpayPaymentId) {
@@ -45,9 +51,9 @@ export class RefundService {
       );
     }
 
-    // Proportional commission reversal
+    const commissionSnap = booking.commissionSnapshot as { commissionAmountPaise: number };
     const commissionReversalPaise = Math.round(
-      (booking.commissionSnapshot.commissionAmountPaise * refundAmountPaise) /
+      (commissionSnap.commissionAmountPaise * refundAmountPaise) /
         Math.max(1, booking.totalAmountPaise)
     );
 
@@ -63,99 +69,113 @@ export class RefundService {
       razorpayRefundId = `rfnd_test_${generateOpaqueToken(8)}`;
     }
 
-    const refund = await withOptionalTransaction(async (session) => {
-      const [createdRefund] = await RefundModel.create(
-        [
-          {
-            refundReference: generateReferenceCode('RFD'),
-            bookingId: booking._id,
-            paymentId: payment._id,
-            vendorId: booking.vendorId,
-            customerId: booking.customerId,
-            amountPaise: refundAmountPaise,
-            commissionReversalPaise,
-            razorpayRefundId,
-            reason: payload.reason,
-            status: RefundStatus.PROCESSED,
-            initiatedBy,
-            processedAt: new Date(),
-          },
-        ],
-        { session: session ?? undefined }
-      );
+    const refund = await withTransaction(async (tx) => {
+      const createdRefund = await tx.refund.create({
+        data: {
+          refundReference: generateReferenceCode('RFD'),
+          bookingId: booking.id,
+          paymentId: payment.id,
+          vendorId: booking.vendorId,
+          customerId: booking.customerId,
+          amountPaise: refundAmountPaise,
+          commissionReversalPaise,
+          razorpayRefundId,
+          reason: payload.reason,
+          status: RefundStatus.PROCESSED,
+          initiatedBy,
+          processedAt: new Date(),
+        },
+      });
 
-      payment.refundedAmountPaise += refundAmountPaise;
-      const isFullRefund = payment.refundedAmountPaise >= payment.amountPaise;
-      payment.status = isFullRefund
-        ? PaymentRecordStatus.REFUNDED
-        : PaymentRecordStatus.PARTIALLY_REFUNDED;
-      await payment.save({ session: session ?? undefined });
+      const nextRefundedTotal = payment.refundedAmountPaise + refundAmountPaise;
+      const isFullRefund = nextRefundedTotal >= payment.amountPaise;
 
-      booking.paymentStatus = isFullRefund
-        ? BookingPaymentStatus.REFUNDED
-        : BookingPaymentStatus.PARTIALLY_REFUNDED;
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          refundedAmountPaise: nextRefundedTotal,
+          status: isFullRefund
+            ? PaymentRecordStatus.REFUNDED
+            : PaymentRecordStatus.PARTIALLY_REFUNDED,
+        },
+      });
 
       if (isFullRefund && booking.bookingStatus !== BookingStatus.CANCELLED) {
         await availabilityService.releaseConfirmedSeats(
-          booking._id,
+          booking.id,
           booking.departureId,
           booking.totalSeats,
-          session
+          tx
         );
         await bookingService.transitionStatus({
-          bookingId: booking._id,
+          bookingId: booking.id,
           toStatus: BookingStatus.CANCELLED,
-          actorType: 'ADMIN',
+          actorType: BookingActorType.ADMIN,
           changedBy: initiatedBy,
           reason: `Full refund processed: ${payload.reason}`,
           paymentStatus: BookingPaymentStatus.REFUNDED,
-          session,
+          tx,
         });
       } else {
-        await booking.save({ session: session ?? undefined });
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: {
+            paymentStatus: isFullRefund
+              ? BookingPaymentStatus.REFUNDED
+              : BookingPaymentStatus.PARTIALLY_REFUNDED,
+          },
+        });
       }
 
       await commissionService.recordRefundReversal({
         vendorId: booking.vendorId,
-        bookingId: booking._id,
-        refundId: createdRefund._id,
+        bookingId: booking.id,
+        refundId: createdRefund.id,
         bookingReference: booking.bookingReference,
         refundAmountPaise,
         commissionReversalPaise,
-        session,
+        tx,
       });
 
       return createdRefund;
     });
 
+    const lead = booking.leadContact as { email: string };
     await notificationService.notifyUser({
-      userId: booking.customerId.toString(),
-      email: booking.leadContact.email,
+      userId: booking.customerId,
+      email: lead.email,
       type: NotificationType.REFUND_PROCESSED,
       title: `Refund Processed for ${booking.bookingReference}`,
       message: `A refund of ₹${(refundAmountPaise / 100).toFixed(2)} has been initiated (Ref: ${refund.refundReference}).`,
-      link: `/bookings/${booking._id.toString()}`,
+      link: `/bookings/${booking.id}`,
     });
 
     return refund;
   }
 
-  async listRefunds(filterScope: { vendorId?: string; customerId?: string }, query: Record<string, unknown>) {
+  async listRefunds(
+    filterScope: { vendorId?: string; customerId?: string },
+    query: Record<string, unknown>
+  ) {
     const { page, limit, skip } = parsePagination(query);
-    const filter: Record<string, unknown> = {};
-    if (filterScope.vendorId) filter.vendorId = filterScope.vendorId;
-    if (filterScope.customerId) filter.customerId = filterScope.customerId;
+    const where: Record<string, unknown> = {};
+    if (filterScope.vendorId) where.vendorId = filterScope.vendorId;
+    if (filterScope.customerId) where.customerId = filterScope.customerId;
 
-    const [items, total] = await Promise.all([
-      RefundModel.find(filter)
-        .populate('bookingId', 'bookingReference totalAmountPaise')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      RefundModel.countDocuments(filter),
+    const [rows, total] = await Promise.all([
+      prisma.refund.findMany({
+        where,
+        include: {
+          booking: { select: { id: true, bookingReference: true, totalAmountPaise: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.refund.count({ where }),
     ]);
 
+    const items = rows.map(({ booking, ...r }) => ({ ...r, bookingId: booking }));
     return { items, meta: buildPaginationMeta(total, page, limit) };
   }
 }

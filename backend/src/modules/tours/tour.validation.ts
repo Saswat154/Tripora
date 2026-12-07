@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { TourStatus, TourType } from './tour.model';
+import { TourStatus, TourType } from '@prisma/client';
 
 export const createTourSchema = z.object({
-  vendorId: z.string().optional(), // Only used by admin creating on behalf of internal/specific vendor
+  vendorId: z.string().optional(),
   title: z.string().min(4).max(200),
   shortDescription: z.string().min(10).max(400),
   fullDescription: z.string().min(20).max(10000),

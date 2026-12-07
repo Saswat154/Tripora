@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { VendorStatus } from './vendor.model';
+import { VendorStatus } from '@prisma/client';
 
 export const updateVendorProfileSchema = z.object({
   businessName: z.string().min(2).max(160).optional(),

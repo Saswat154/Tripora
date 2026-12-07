@@ -1,13 +1,27 @@
-import { ClientSession, Types } from 'mongoose';
-import { TourDepartureModel, DepartureStatus } from '../departures/departure.model';
-import { HoldStatus, InventoryHoldModel } from './inventoryHold.model';
+import { DepartureStatus, HoldStatus } from '@prisma/client';
+import { DbClient, prisma } from '../../config/database';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors';
+
+export { HoldStatus };
 
 export class AvailabilityService {
   async checkDepartureAvailability(departureId: string, requestedSeats = 1) {
-    const dep = await TourDepartureModel.findById(departureId)
-      .populate('tourId', 'title slug minGroupSize maxCapacity adultPricePaise childPricePaise')
-      .lean();
+    const dep = await prisma.tourDeparture.findUnique({
+      where: { id: departureId },
+      include: {
+        tour: {
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            minGroupSize: true,
+            maxCapacity: true,
+            adultPricePaise: true,
+            childPricePaise: true,
+          },
+        },
+      },
+    });
     if (!dep) throw new NotFoundError('Departure not found');
 
     const availableSeats = Math.max(0, dep.totalCapacity - dep.confirmedSeats - dep.heldSeats);
@@ -17,7 +31,7 @@ export class AvailabilityService {
       availableSeats >= requestedSeats;
 
     return {
-      departureId: dep._id,
+      departureId: dep.id,
       status: dep.status,
       totalCapacity: dep.totalCapacity,
       confirmedSeats: dep.confirmedSeats,
@@ -37,204 +51,163 @@ export class AvailabilityService {
     const start = new Date(targetYear, targetMonth, 1);
     const end = new Date(targetYear, targetMonth + 1, 1);
 
-    const departures = await TourDepartureModel.find({
-      vendorId,
-      startDate: { $gte: start, $lt: end },
-    })
-      .populate('tourId', 'title slug durationDays')
-      .sort({ startDate: 1 })
-      .lean();
+    const rows = await prisma.tourDeparture.findMany({
+      where: {
+        vendorId,
+        startDate: { gte: start, lt: end },
+      },
+      include: {
+        tour: { select: { id: true, title: true, slug: true, durationDays: true } },
+      },
+      orderBy: { startDate: 'asc' },
+    });
 
-    return departures.map((dep) => ({
+    return rows.map(({ tour, ...dep }) => ({
       ...dep,
+      tourId: tour,
       availableSeats: Math.max(0, dep.totalCapacity - dep.confirmedSeats - dep.heldSeats),
     }));
   }
 
   /**
-   * Atomically reserves `seats` on `departureId` by incrementing `heldSeats`
-   * ONLY if `confirmedSeats + heldSeats + seats <= totalCapacity`.
+   * Atomically reserves `seats` inside PostgreSQL using a row-locking conditional UPDATE:
+   * ("confirmed_seats" + "held_seats" + seats) <= "total_capacity"
    */
   async reserveSeatsAtomic(params: {
-    departureId: string | Types.ObjectId;
-    bookingId: string | Types.ObjectId;
+    departureId: string;
+    bookingId: string;
     seats: number;
     expiresAt: Date;
-    session?: ClientSession | null;
+    tx: DbClient;
   }) {
-    const { departureId, bookingId, seats, expiresAt, session } = params;
+    const { departureId, bookingId, seats, expiresAt, tx } = params;
     if (seats < 1) throw new BadRequestError('At least 1 seat must be reserved');
 
-    // Guard against duplicate reservation for same booking
-    const existingHold = await InventoryHoldModel.findOne({ bookingId }).session(session ?? null);
+    const existingHold = await tx.inventoryHold.findUnique({ where: { bookingId } });
     if (existingHold) {
       return existingHold;
     }
 
-    const updatedDeparture = await TourDepartureModel.findOneAndUpdate(
-      {
-        _id: departureId,
-        status: DepartureStatus.OPEN,
-        bookingCutoff: { $gt: new Date() },
-        $expr: {
-          $lte: [{ $add: ['$confirmedSeats', '$heldSeats', seats] }, '$totalCapacity'],
-        },
-      },
-      {
-        $inc: { heldSeats: seats },
-      },
-      {
-        new: true,
-        session: session ?? undefined,
-      }
-    );
+    const updatedRows = await tx.$executeRaw`
+      UPDATE "tour_departures"
+      SET "held_seats" = "held_seats" + ${seats},
+          "updated_at" = NOW()
+      WHERE "id" = ${departureId}
+        AND "status" = 'OPEN'
+        AND "booking_cutoff" > NOW()
+        AND ("confirmed_seats" + "held_seats" + ${seats}) <= "total_capacity"
+    `;
 
-    if (!updatedDeparture) {
+    if (updatedRows === 0) {
       throw new ConflictError(
         'Selected departure does not have enough available seats or booking cutoff has passed',
         'INSUFFICIENT_INVENTORY'
       );
     }
 
-    try {
-      const [hold] = await InventoryHoldModel.create(
-        [
-          {
-            bookingId,
-            departureId,
-            seats,
-            status: HoldStatus.ACTIVE,
-            expiresAt,
-          },
-        ],
-        { session: session ?? undefined }
-      );
-      return hold;
-    } catch (err) {
-      // Compensate heldSeats if hold creation failed outside a replica-set transaction
-      if (!session) {
-        await TourDepartureModel.updateOne(
-          { _id: departureId, heldSeats: { $gte: seats } },
-          { $inc: { heldSeats: -seats } }
-        );
-      }
-      throw err;
-    }
+    return tx.inventoryHold.create({
+      data: {
+        bookingId,
+        departureId,
+        seats,
+        status: HoldStatus.ACTIVE,
+        expiresAt,
+      },
+    });
   }
 
-  /**
-   * Converts an ACTIVE inventory hold to CONFIRMED and moves seats from heldSeats to confirmedSeats.
-   */
-  async confirmHoldAtomic(
-    bookingId: string | Types.ObjectId,
-    session?: ClientSession | null
-  ) {
-    const hold = await InventoryHoldModel.findOneAndUpdate(
-      { bookingId, status: HoldStatus.ACTIVE },
-      { $set: { status: HoldStatus.CONFIRMED, confirmedAt: new Date() } },
-      { new: true, session: session ?? undefined }
-    );
-
-    if (!hold) {
-      const alreadyConfirmed = await InventoryHoldModel.findOne({
-        bookingId,
-        status: HoldStatus.CONFIRMED,
-      }).session(session ?? null);
-      if (alreadyConfirmed) return alreadyConfirmed;
+  async confirmHoldAtomic(bookingId: string, tx: DbClient) {
+    const activeHold = await tx.inventoryHold.findUnique({ where: { bookingId } });
+    if (!activeHold) {
+      throw new ConflictError('Inventory hold not found');
+    }
+    if (activeHold.status === HoldStatus.CONFIRMED) {
+      return activeHold;
+    }
+    if (activeHold.status !== HoldStatus.ACTIVE) {
       throw new ConflictError('Active inventory hold not found or already expired/released');
     }
 
-    const updatedDep = await TourDepartureModel.findOneAndUpdate(
-      { _id: hold.departureId, heldSeats: { $gte: hold.seats } },
-      { $inc: { heldSeats: -hold.seats, confirmedSeats: hold.seats } },
-      { new: true, session: session ?? undefined }
-    );
+    const holdUpdated = await tx.inventoryHold.updateMany({
+      where: { bookingId, status: HoldStatus.ACTIVE },
+      data: { status: HoldStatus.CONFIRMED, confirmedAt: new Date() },
+    });
+    if (holdUpdated.count === 0) {
+      const recheck = await tx.inventoryHold.findUnique({ where: { bookingId } });
+      if (recheck?.status === HoldStatus.CONFIRMED) return recheck;
+      throw new ConflictError('Active inventory hold not found or already expired/released');
+    }
 
-    if (!updatedDep) {
-      if (!session) {
-        await InventoryHoldModel.updateOne(
-          { _id: hold._id },
-          { $set: { status: HoldStatus.ACTIVE }, $unset: { confirmedAt: 1 } }
-        );
-      }
+    const depUpdated = await tx.$executeRaw`
+      UPDATE "tour_departures"
+      SET "held_seats" = "held_seats" - ${activeHold.seats},
+          "confirmed_seats" = "confirmed_seats" + ${activeHold.seats},
+          "status" = CASE
+            WHEN "status" = 'OPEN' AND ("confirmed_seats" + ${activeHold.seats}) >= "total_capacity" THEN 'FULL'::"DepartureStatus"
+            ELSE "status"
+          END,
+          "updated_at" = NOW()
+      WHERE "id" = ${activeHold.departureId}
+        AND "held_seats" >= ${activeHold.seats}
+    `;
+
+    if (depUpdated === 0) {
       throw new ConflictError('Departure inventory state inconsistency during confirmation');
     }
 
-    if (
-      updatedDep.status === DepartureStatus.OPEN &&
-      updatedDep.confirmedSeats >= updatedDep.totalCapacity
-    ) {
-      await TourDepartureModel.updateOne(
-        { _id: updatedDep._id },
-        { $set: { status: DepartureStatus.FULL } },
-        { session: session ?? undefined }
-      );
-    }
-
-    return hold;
+    return tx.inventoryHold.findUniqueOrThrow({ where: { bookingId } });
   }
 
-  /**
-   * Releases an ACTIVE hold back to departure inventory (e.g. failed payment or cancellation before confirmation).
-   */
   async releaseHoldAtomic(
-    bookingId: string | Types.ObjectId,
-    targetStatus: HoldStatus.RELEASED | HoldStatus.EXPIRED = HoldStatus.RELEASED,
-    session?: ClientSession | null
+    bookingId: string,
+    targetStatus: 'RELEASED' | 'EXPIRED' = HoldStatus.RELEASED,
+    tx: DbClient
   ) {
-    const hold = await InventoryHoldModel.findOneAndUpdate(
-      { bookingId, status: HoldStatus.ACTIVE },
-      { $set: { status: targetStatus, releasedAt: new Date() } },
-      { new: true, session: session ?? undefined }
-    );
-
+    const hold = await tx.inventoryHold.findFirst({
+      where: { bookingId, status: HoldStatus.ACTIVE },
+    });
     if (!hold) return null;
 
-    await TourDepartureModel.updateOne(
-      { _id: hold.departureId, heldSeats: { $gte: hold.seats } },
-      { $inc: { heldSeats: -hold.seats } },
-      { session: session ?? undefined }
-    );
+    const updated = await tx.inventoryHold.updateMany({
+      where: { id: hold.id, status: HoldStatus.ACTIVE },
+      data: { status: targetStatus as HoldStatus, releasedAt: new Date() },
+    });
+    if (updated.count === 0) return null;
 
-    return hold;
+    await tx.$executeRaw`
+      UPDATE "tour_departures"
+      SET "held_seats" = GREATEST(0, "held_seats" - ${hold.seats}),
+          "updated_at" = NOW()
+      WHERE "id" = ${hold.departureId}
+    `;
+
+    return tx.inventoryHold.findUnique({ where: { id: hold.id } });
   }
 
-  /**
-   * Releases previously CONFIRMED seats when a confirmed booking is cancelled.
-   */
   async releaseConfirmedSeats(
-    bookingId: string | Types.ObjectId,
-    departureId: string | Types.ObjectId,
+    bookingId: string,
+    departureId: string,
     seats: number,
-    session?: ClientSession | null
+    tx: DbClient
   ) {
-    const hold = await InventoryHoldModel.findOneAndUpdate(
-      { bookingId, status: HoldStatus.CONFIRMED },
-      { $set: { status: HoldStatus.RELEASED, releasedAt: new Date() } },
-      { new: true, session: session ?? undefined }
-    );
+    const updated = await tx.inventoryHold.updateMany({
+      where: { bookingId, status: HoldStatus.CONFIRMED },
+      data: { status: HoldStatus.RELEASED, releasedAt: new Date() },
+    });
+    if (updated.count === 0) return null;
 
-    if (!hold) return null;
+    await tx.$executeRaw`
+      UPDATE "tour_departures"
+      SET "confirmed_seats" = GREATEST(0, "confirmed_seats" - ${seats}),
+          "status" = CASE
+            WHEN "status" = 'FULL' AND (GREATEST(0, "confirmed_seats" - ${seats}) + "held_seats") < "total_capacity" THEN 'OPEN'::"DepartureStatus"
+            ELSE "status"
+          END,
+          "updated_at" = NOW()
+      WHERE "id" = ${departureId}
+    `;
 
-    const updated = await TourDepartureModel.findOneAndUpdate(
-      { _id: departureId, confirmedSeats: { $gte: seats } },
-      { $inc: { confirmedSeats: -seats } },
-      { new: true, session: session ?? undefined }
-    );
-
-    if (
-      updated &&
-      updated.status === DepartureStatus.FULL &&
-      updated.confirmedSeats + updated.heldSeats < updated.totalCapacity
-    ) {
-      await TourDepartureModel.updateOne(
-        { _id: updated._id },
-        { $set: { status: DepartureStatus.OPEN } },
-        { session: session ?? undefined }
-      );
-    }
-
-    return hold;
+    return tx.inventoryHold.findUnique({ where: { bookingId } });
   }
 }
 
